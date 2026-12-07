@@ -1,52 +1,56 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Tracy (https://tracy.nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tracy;
+
+use function is_string;
+use const DIRECTORY_SEPARATOR, FILE_APPEND, LOCK_EX;
 
 
 /**
- * Logger.
+ * Logs messages and exceptions to files and sends email notifications on critical errors.
  */
 class Logger implements ILogger
 {
-	/** @var string|null name of the directory where errors should be logged */
+	/** @var ?string name of the directory where errors should be logged */
 	public $directory;
 
-	/** @var string|array|null email or emails to which send error notifications */
+	/** @var string|string[]|null email or emails to which send error notifications */
 	public $email;
 
-	/** @var string|null sender of email notifications */
+	/** @var ?string sender of email notifications */
 	public $fromEmail;
 
-	/** @var mixed interval for sending email is 2 days */
+	/** @var string|int  interval for sending email is 2 days */
 	public $emailSnooze = '2 days';
 
-	/** @var callable handler for sending emails */
+	/** @var ?callable(mixed $message, string $email): void  handler for sending emails, null disables sending */
 	public $mailer;
 
-	/** @var BlueScreen|null */
+	/** @var ?BlueScreen */
 	private $blueScreen;
 
 
+	/**
+	 * @param  string|string[]|null  $email
+	 */
 	public function __construct(?string $directory, string|array|null $email = null, ?BlueScreen $blueScreen = null)
 	{
 		$this->directory = $directory;
 		$this->email = $email;
 		$this->blueScreen = $blueScreen;
-		$this->mailer = [$this, 'defaultMailer'];
+		$this->mailer = $this->defaultMailer(...);
 	}
 
 
 	/**
 	 * Logs message or exception to file and sends email notification.
 	 * For levels ERROR, EXCEPTION and CRITICAL it sends email.
-	 * @return string|null logged error filename
+	 * @return ?string  logged error filename
 	 */
 	public function log(mixed $message, string $level = self::INFO)
 	{
@@ -84,17 +88,25 @@ class Logger implements ILogger
 	public static function formatMessage($message): string
 	{
 		if ($message instanceof \Throwable) {
+			$tmp = [];
 			foreach (Helpers::getExceptionChain($message) as $exception) {
 				$tmp[] = ($exception instanceof \ErrorException
 					? Helpers::errorTypeToString($exception->getSeverity()) . ': ' . $exception->getMessage()
-					: get_debug_type($exception) . ': ' . $exception->getMessage() . ($exception->getCode() ? ' #' . $exception->getCode() : '')
+					: get_debug_type($exception)
+						. ': '
+						. $exception->getMessage()
+						. ($exception->getCode() ? ' #' . $exception->getCode() : '')
 				) . ' in ' . $exception->getFile() . ':' . $exception->getLine();
 			}
 
 			$message = implode("\ncaused by ", $tmp);
 
 		} elseif (!is_string($message)) {
-			$message = Dumper::toText($message);
+			$blueScreen = Debugger::getBlueScreen();
+			$message = Dumper::toText($message, [
+				Dumper::SCRUBBER => $blueScreen->scrubber,
+				Dumper::KEYS_TO_HIDE => $blueScreen->keysToHide,
+			]);
 		}
 
 		return trim($message);
@@ -109,7 +121,7 @@ class Logger implements ILogger
 		return implode(' ', [
 			date('[Y-m-d H-i-s]'),
 			preg_replace('#\s*\r?\n\s*#', ' ', static::formatMessage($message)),
-			' @  ' . Helpers::getSource(),
+			' @  ' . Debugger::getBlueScreen()->getSource(),
 			$exceptionFile ? ' @@  ' . basename($exceptionFile) : null,
 		]);
 	}
@@ -117,6 +129,7 @@ class Logger implements ILogger
 
 	public function getExceptionFile(\Throwable $exception, string $level = self::EXCEPTION): string
 	{
+		$data = [];
 		foreach (Helpers::getExceptionChain($exception) as $exception) {
 			$data[] = [
 				$exception::class, $exception->getMessage(), $exception->getCode(), $exception->getFile(), $exception->getLine(),
@@ -127,10 +140,11 @@ class Logger implements ILogger
 			];
 		}
 
-		$hash = substr(md5(serialize($data)), 0, 10);
-		$dir = strtr($this->directory . '/', '\\/', DIRECTORY_SEPARATOR . DIRECTORY_SEPARATOR);
+		$hash = substr(hash('xxh128', serialize($data)), 0, 10);
+		assert($this->directory !== null);
+		$dir = strtr($this->directory . '/', '\/', DIRECTORY_SEPARATOR . DIRECTORY_SEPARATOR);
 		foreach (new \DirectoryIterator($this->directory) as $file) {
-			if (strpos($file->getBasename(), $hash)) {
+			if (str_ends_with($file->getBasename(), "$hash.html")) {
 				return $dir . $file;
 			}
 		}
@@ -145,9 +159,9 @@ class Logger implements ILogger
 	 */
 	protected function logException(\Throwable $exception, ?string $file = null): string
 	{
-		$file = $file ?: $this->getExceptionFile($exception);
-		$bs = $this->blueScreen ?: new BlueScreen;
-		$bs->renderToFile($exception, $file);
+		$file ??= $this->getExceptionFile($exception);
+		$bs = $this->blueScreen ?? new BlueScreen;
+		$bs->renderToFile($exception, $file, Helpers::findCallerLocation());
 		return $file;
 	}
 
@@ -157,17 +171,52 @@ class Logger implements ILogger
 	 */
 	protected function sendEmail($message): void
 	{
-		$snooze = is_numeric($this->emailSnooze)
-			? $this->emailSnooze
-			: strtotime($this->emailSnooze) - time();
+		if (!$this->email || !$this->mailer) {
+			return;
+		}
 
-		if (
-			$this->email
-			&& $this->mailer
-			&& @filemtime($this->directory . '/email-sent') + $snooze < time() // @ file may not exist
-			&& @file_put_contents($this->directory . '/email-sent', 'sent') // @ file may not be writable
-		) {
-			($this->mailer)($message, implode(', ', (array) $this->email));
+		if (is_numeric($this->emailSnooze)) {
+			$snooze = (int) $this->emailSnooze;
+		} elseif (($time = strtotime($this->emailSnooze)) !== false) {
+			$snooze = $time - time();
+		} else {
+			throw new \InvalidArgumentException("Invalid time interval '$this->emailSnooze'.");
+		}
+
+		$this->throttle(
+			$this->directory . '/email-sent',
+			$snooze,
+			fn() => ($this->mailer)($message, implode(', ', (array) $this->email)),
+		);
+	}
+
+
+	/**
+	 * Executes the action at most once per given interval. The check is atomic across
+	 * concurrent requests and the interval restarts only after the action succeeds.
+	 * @param  \Closure(): void  $action
+	 */
+	private function throttle(string $lockFile, int $interval, \Closure $action): void
+	{
+		$handle = @fopen($lockFile, 'c+'); // @ - file may not be writable
+		if (!$handle) {
+			return;
+		}
+
+		try {
+			if (!flock($handle, LOCK_EX)) {
+				return;
+			}
+
+			$stat = fstat($handle);
+			if ($stat['size'] === 0 || $stat['mtime'] + $interval < time()) {
+				$action();
+				ftruncate($handle, 0);
+				fwrite($handle, date('c'));
+			}
+		} finally {
+			flock($handle, LOCK_UN);
+			fclose($handle);
 		}
 	}
 
@@ -180,21 +229,16 @@ class Logger implements ILogger
 	public function defaultMailer($message, string $email): void
 	{
 		$host = preg_replace('#[^\w.-]+#', '', $_SERVER['SERVER_NAME'] ?? php_uname('n'));
-		$parts = str_replace(
-			["\r\n", "\n"],
-			["\n", PHP_EOL],
-			[
-				'headers' => implode("\n", [
-					'From: ' . ($this->fromEmail ?: "noreply@$host"),
-					'X-Mailer: Tracy',
-					'Content-Type: text/plain; charset=UTF-8',
-					'Content-Transfer-Encoding: 8bit',
-				]) . "\n",
-				'subject' => "PHP: An error occurred on the server $host",
-				'body' => static::formatMessage($message) . "\n\nsource: " . Helpers::getSource(),
-			],
+		mail(
+			$email,
+			"PHP: An error occurred on the server $host",
+			static::formatMessage($message) . "\n\nsource: " . ($this->blueScreen ?? Debugger::getBlueScreen())->getSource(),
+			implode("\r\n", [
+				'From: ' . ($this->fromEmail ?? "noreply@$host"),
+				'X-Mailer: Tracy',
+				'Content-Type: text/plain; charset=UTF-8',
+				'Content-Transfer-Encoding: 8bit',
+			]),
 		);
-
-		mail($email, $parts['subject'], $parts['body'], $parts['headers']);
 	}
 }

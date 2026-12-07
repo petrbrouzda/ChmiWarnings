@@ -5,8 +5,7 @@
 const MOVE_THRESHOLD = 100;
 
 // enables <a class="tracy-toggle" href="#"> or <span data-tracy-ref="#"> toggling
-class Toggle
-{
+class Toggle {
 	static init() {
 		let start;
 		document.documentElement.addEventListener('mousedown', (e) => {
@@ -18,21 +17,21 @@ class Toggle
 			if (
 				!e.shiftKey && !e.ctrlKey && !e.metaKey
 				&& (el = e.target.closest('.tracy-toggle'))
-				&& Math.pow(start[0] - e.clientX, 2) + Math.pow(start[1] - e.clientY, 2) < MOVE_THRESHOLD
+				&& (!start || Math.pow(start[0] - e.clientX, 2) + Math.pow(start[1] - e.clientY, 2) < MOVE_THRESHOLD) // no start = keyboard activation
 			) {
 				Toggle.toggle(el, undefined, e);
 				e.preventDefault();
 				e.stopImmediatePropagation();
 			}
 		});
-		Toggle.init = function() {};
+		Toggle.init = function () {};
 	}
 
 
 	// changes element visibility
 	static toggle(el, expand, e) {
 		let collapsed = el.classList.contains('tracy-collapsed'),
-			ref = el.getAttribute('data-tracy-ref') || el.getAttribute('href', 2),
+			ref = el.getAttribute('data-tracy-ref') || el.getAttribute('href'),
 			dest = el;
 
 		if (typeof expand === 'undefined') {
@@ -41,7 +40,7 @@ class Toggle
 
 		el.dispatchEvent(new CustomEvent('tracy-beforetoggle', {
 			bubbles: true,
-			detail: {collapsed: !expand, originalEvent: e}
+			detail: { collapsed: !expand, originalEvent: e },
 		}));
 
 		if (!ref || ref === '#') {
@@ -60,7 +59,7 @@ class Toggle
 
 		el.dispatchEvent(new CustomEvent('tracy-toggle', {
 			bubbles: true,
-			detail: {relatedTarget: dest, collapsed: !expand, originalEvent: e}
+			detail: { relatedTarget: dest, collapsed: !expand, originalEvent: e },
 		}));
 	}
 
@@ -74,7 +73,12 @@ class Toggle
 			}
 		});
 
-		let toggles = JSON.parse(sessionStorage.getItem('tracy-toggles-' + baseEl.id));
+		let toggles;
+		try {
+			toggles = JSON.parse(sessionStorage.getItem('tracy-toggles-' + baseEl.id));
+		} catch {
+			// ignore corrupt data
+		}
 		if (toggles && restore !== false) {
 			toggles.forEach((item) => {
 				let el = baseEl;
@@ -89,9 +93,9 @@ class Toggle
 			});
 		}
 
-		window.addEventListener('unload', () => {
+		window.addEventListener('pagehide', () => {
 			toggles = saved.map((el) => {
-				let item = {path: [], text: el.textContent, expand: !el.classList.contains('tracy-collapsed')};
+				let item = { path: [], text: el.textContent, expand: !el.classList.contains('tracy-collapsed') };
 				do {
 					item.path.unshift(Array.from(el.parentNode.children).indexOf(el));
 					el = el.parentNode;

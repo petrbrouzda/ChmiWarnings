@@ -1,93 +1,259 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Latte (https://latte.nette.org)
  * Copyright (c) 2008 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Latte\Runtime;
 
 use Latte;
+use Latte\Compiler\Escaper;
 use Latte\Engine;
-use Latte\Policy;
+use function in_array, is_array;
 
 
 /**
- * Template.
+ * Base class for compiled templates.
  */
 class Template
 {
-	use Latte\Strict;
-
 	public const
-		LAYER_TOP = 0,
-		LAYER_SNIPPET = 'snippet',
-		LAYER_LOCAL = 'local';
+		LayerTop = 0,
+		LayerSnippet = 'snippet',
+		LayerLocal = 'local';
 
-	protected const CONTENT_TYPE = Engine::CONTENT_HTML;
+	public const ContentType = Latte\ContentType::Html;
 
-	protected const BLOCKS = [];
+	public const Blocks = [];
 
-	/** @var \stdClass global accumulators for intermediate results */
-	public $global;
+	/** @internal */
+	protected string|false|null $parentName = null;
 
-	/** @var mixed[]  @internal */
-	protected $params = [];
-
-	/** @var FilterExecutor */
-	protected $filters;
-
-	/** @var string|false|null  @internal */
-	protected $parentName;
+	/** @var mixed[]  variables passed explicitly to the parent template @internal */
+	protected array $parentArgs = [];
 
 	/** @var mixed[][] */
-	protected $varStack = [];
+	protected array $varStack = [];
 
 	/** @var Block[][] */
-	private $blocks;
+	protected array $blocks;
 
 	/** @var mixed[][] */
-	private $blockStack = [];
+	private array $blockStack = [];
 
-	/** @var Engine */
-	private $engine;
+	/** @var string[]  names of blocks being currently rendered */
+	private array $renderingBlocks = [];
+	private ?Template $referringTemplate = null;
+	private ?string $referenceType = null;
 
-	/** @var string */
-	private $name;
 
-	/** @var Policy|null */
-	private $policy;
-
-	/** @var Template|null */
-	private $referringTemplate;
-
-	/** @var string|null */
-	private $referenceType;
+	public function __construct(
+		private readonly Engine $engine,
+		/** @var array<string, mixed> */
+		protected array $params,
+		protected FilterExecutor $filters,
+		public \stdClass $global,
+		private readonly string $name,
+	) {
+		$this->initBlockLayer(self::LayerTop);
+		$this->initBlockLayer(self::LayerLocal);
+		$this->initBlockLayer(self::LayerSnippet);
+	}
 
 
 	/**
-	 * @param  mixed[]  $params
-	 * @param  mixed[]  $providers
+	 * Renders template.
+	 * @internal
 	 */
-	public function __construct(
-		Engine $engine,
+	public function render(?string $block = null): void
+	{
+		$extensions = $this->engine->getExtensions();
+		try {
+			foreach ($extensions as $extension) {
+				$extension->beforeRender($this);
+			}
+
+			$params = $this->prepare();
+
+			if ($this->parentName === null && !$this->referringTemplate && isset($this->global->coreParentFinder)) {
+				$this->parentName = ($this->global->coreParentFinder)($this);
+			}
+
+			if ($this->referenceType === 'import') {
+				if ($this->parentName) {
+					throw new Latte\RuntimeException('Imported template cannot use {extends} or {layout}, use {import}');
+				}
+
+			} elseif ($this->parentName) { // extends
+				$this->params = $params;
+				$this->createTemplate($this->parentName, $this->parentArgs + $params, 'extends')->render($block);
+
+			} elseif ($block !== null) { // single block rendering
+				$this->renderBlock($block, $this->params);
+
+			} else {
+				$this->main($params);
+			}
+		} finally {
+			foreach ($extensions as $extension) {
+				$extension->afterRender($this);
+			}
+		}
+	}
+
+
+	/**
+	 * Renders block.
+	 * @param  mixed[]  $params
+	 * @param  string|\Closure|null  $mod  content-type name or modifier closure
+	 * @internal
+	 */
+	public function renderBlock(
+		?string $name,
 		array $params,
-		FilterExecutor $filters,
-		array $providers,
-		string $name,
-		?Policy $policy
-	) {
-		$this->engine = $engine;
-		$this->params = $params;
-		$this->filters = $filters;
-		$this->name = $name;
-		$this->policy = $policy;
-		$this->global = (object) $providers;
-		$this->initBlockLayer(self::LAYER_TOP);
-		$this->initBlockLayer(self::LAYER_LOCAL);
-		$this->initBlockLayer(self::LAYER_SNIPPET);
+		string|\Closure|null $mod = null,
+		int|string|null $layer = null,
+	): void
+	{
+		$name ??= end($this->renderingBlocks) ?: throw new Latte\RuntimeException('Cannot include this block outside of any block.');
+		$block = $layer
+			? ($this->blocks[$layer][$name] ?? null)
+			: ($this->blocks[self::LayerLocal][$name] ?? $this->blocks[self::LayerTop][$name] ?? null);
+
+		if (!$block) {
+			$hint = $layer && ($t = Latte\Helpers::getSuggestion($this->getBlockNames($layer), $name))
+				? ", did you mean '$t'?"
+				: '.';
+			$name = $layer ? "$layer $name" : $name;
+			throw new Latte\RuntimeException("Cannot include undefined block '$name'$hint");
+		}
+
+		$this->renderingBlocks[] = $name;
+		$level = $block->level;
+		$block->level = 0;
+		try {
+			$this->filter(
+				fn() => $block->functions[0]($params),
+				$mod,
+				$block->contentType ?? static::ContentType,
+				"block $name",
+			);
+		} finally {
+			$block->level = $level;
+			array_pop($this->renderingBlocks);
+		}
+	}
+
+
+	/**
+	 * Renders parent block.
+	 * @param  mixed[]  $params
+	 * @internal
+	 */
+	public function renderParentBlock(?string $name, array $params): void
+	{
+		$name ??= end($this->renderingBlocks) ?: throw new Latte\RuntimeException('Cannot include parent block outside of any block.');
+		$block = $this->blocks[self::LayerLocal][$name] ?? $this->blocks[self::LayerTop][$name] ?? null;
+		if (!$block || !isset($block->functions[$block->level + 1])) {
+			throw new Latte\RuntimeException("Cannot include undefined parent block '$name'.");
+		}
+
+		$block->level++;
+		try {
+			$block->functions[$block->level]($params);
+		} finally {
+			$block->level--;
+		}
+	}
+
+
+	/**
+	 * @param  string|\Closure|null  $mod  content-type name or modifier closure
+	 * @internal
+	 */
+	public function renderToContentType(string|\Closure|null $mod, ?string $block = null): void
+	{
+		$this->filter(
+			fn() => $this->render($block),
+			$mod,
+			static::ContentType,
+			"'$this->name'",
+		);
+	}
+
+
+	/**
+	 * Renders template.
+	 * @param  mixed[]  $params
+	 * @internal
+	 */
+	public function createTemplate(string $name, array $params, string $relation): self
+	{
+		$name = $this->engine->getLoader()->getReferredName($name, $this->name);
+		$child = $relation === 'sandbox'
+			? (clone $this->engine)->setSandboxMode()->createTemplate($name, $params)
+			: $this->engine->createTemplate($name, $params, clearCache: false);
+
+		$child->referringTemplate = $this;
+		$child->referenceType = $relation;
+		$child->global = $this->global;
+
+		if (in_array($relation, ['extends', 'includeblock', 'import', 'embed'], true)) {
+			foreach ($child->blocks[self::LayerTop] as $nm => $block) {
+				$this->addBlock($nm, $block->contentType ?? static::ContentType, $block->functions);
+			}
+
+			$child->blocks[self::LayerTop] = &$this->blocks[self::LayerTop];
+
+			$this->blocks[self::LayerSnippet] += $child->blocks[self::LayerSnippet];
+			$child->blocks[self::LayerSnippet] = &$this->blocks[self::LayerSnippet];
+
+			$child->renderingBlocks = &$this->renderingBlocks;
+		}
+
+		return $child;
+	}
+
+
+	/**
+	 * @param  string|\Closure|null  $targetType  content-type name or modifier closure
+	 */
+	private function filter(callable $producer, string|\Closure|null $targetType, string $contentType, string $name): void
+	{
+		if ($targetType === null || $targetType === $contentType) {
+			$producer();
+
+		} elseif ($targetType instanceof \Closure) {
+			echo $targetType($this->capture($producer), $contentType);
+
+		} elseif ($filter = Escaper::getConvertor($contentType, $targetType)) {
+			echo $filter($this->capture($producer));
+
+		} else {
+			throw new Latte\RuntimeException(sprintf(
+				"Including $name with content type %s into incompatible type %s.",
+				strtoupper($contentType),
+				strtoupper($targetType),
+			));
+		}
+	}
+
+
+	/**
+	 * Captures output to string.
+	 * @internal
+	 */
+	public function capture(callable $function): string
+	{
+		try {
+			ob_start(fn() => '');
+			$function();
+			return ob_get_clean();
+		} catch (\Throwable $e) {
+			ob_end_clean();
+			throw $e;
+		}
 	}
 
 
@@ -105,38 +271,11 @@ class Template
 
 	/**
 	 * Returns array of all parameters.
-	 * @return mixed[]
+	 * @return array<string, mixed>
 	 */
 	public function getParameters(): array
 	{
 		return $this->params;
-	}
-
-
-	/** @deprecated */
-	public function getParameter(string $name)
-	{
-		trigger_error(__METHOD__ . '() is deprecated, use getParameters()', E_USER_DEPRECATED);
-		if (!array_key_exists($name, $this->params)) {
-			trigger_error("The variable '$name' does not exist in template.", E_USER_NOTICE);
-		}
-		return $this->params[$name];
-	}
-
-
-	/**
-	 * @param  int|string  $layer
-	 * @return string[]
-	 */
-	public function getBlockNames($layer = self::LAYER_TOP): array
-	{
-		return array_keys($this->blocks[$layer] ?? []);
-	}
-
-
-	public function getContentType(): string
-	{
-		return static::CONTENT_TYPE;
 	}
 
 
@@ -152,132 +291,25 @@ class Template
 	}
 
 
+	/**
+	 * Returns the relation type ('extends', 'include', 'import', 'embed', 'sandbox'), or null for root.
+	 */
 	public function getReferenceType(): ?string
 	{
 		return $this->referenceType;
 	}
 
 
-	/**
-	 * Renders template.
-	 * @internal
-	 */
-	public function render(?string $block = null): void
+	/** @return array<string, mixed> */
+	public function prepare(): array
 	{
-		$level = ob_get_level();
-		try {
-			$this->prepare();
-			if (!$this->doRender($block)) {
-				$this->main();
-			}
-
-		} catch (\Throwable $e) {
-			while (ob_get_level() > $level) {
-				ob_end_clean();
-			}
-
-			throw $e;
-		}
+		return $this->params;
 	}
 
 
-	private function doRender(?string $block = null): bool
+	/** @param mixed[]  $params */
+	public function main(array $params): void
 	{
-		if ($this->parentName === null && isset($this->global->coreParentFinder)) {
-			$this->parentName = ($this->global->coreParentFinder)($this);
-		}
-		if (isset($this->global->snippetBridge) && !isset($this->global->snippetDriver)) {
-			$this->global->snippetDriver = new SnippetDriver($this->global->snippetBridge);
-		}
-		Filters::$xhtml = (bool) preg_match('#xml|xhtml#', static::CONTENT_TYPE);
-
-		if ($this->referenceType === 'import') {
-			if ($this->parentName) {
-				throw new Latte\RuntimeException('Imported template cannot use {extends} or {layout}, use {import}');
-			}
-
-		} elseif ($this->parentName) { // extends
-			ob_start(function () {});
-			$this->params = $this->main();
-			ob_end_clean();
-			$this->createTemplate($this->parentName, $this->params, 'extends')->render($block);
-
-		} elseif ($block !== null) { // single block rendering
-			$this->renderBlock($block, $this->params);
-
-		} elseif (
-			isset($this->global->snippetDriver)
-			&& $this->global->snippetDriver->renderSnippets($this->blocks[self::LAYER_SNIPPET], $this->params)
-		) {
-			// nothing
-		} else {
-			return false;
-		}
-
-		return true;
-	}
-
-
-	/**
-	 * Renders template.
-	 * @param  mixed[]  $params
-	 * @internal
-	 */
-	public function createTemplate(string $name, array $params, string $referenceType): self
-	{
-		$name = $this->engine->getLoader()->getReferredName($name, $this->name);
-		$referred = $referenceType === 'sandbox'
-			? (clone $this->engine)->setSandboxMode()->createTemplate($name, $params)
-			: $this->engine->createTemplate($name, $params);
-
-		$referred->referringTemplate = $this;
-		$referred->referenceType = $referenceType;
-		$referred->global = $this->global;
-
-		if (in_array($referenceType, ['extends', 'includeblock', 'import', 'embed'], true)) {
-			foreach ($referred->blocks[self::LAYER_TOP] as $nm => $block) {
-				$this->addBlock($nm, $block->contentType, $block->functions);
-			}
-
-			$referred->blocks[self::LAYER_TOP] = &$this->blocks[self::LAYER_TOP];
-
-			$this->blocks[self::LAYER_SNIPPET] += $referred->blocks[self::LAYER_SNIPPET];
-			$referred->blocks[self::LAYER_SNIPPET] = &$this->blocks[self::LAYER_SNIPPET];
-		}
-
-		($this->engine->probe)($referred);
-		return $referred;
-	}
-
-
-	/**
-	 * @param  string|\Closure|null  $mod  content-type name or modifier closure
-	 * @internal
-	 */
-	public function renderToContentType($mod, ?string $block = null): void
-	{
-		$this->filter(
-			function () use ($block) { $this->render($block); },
-			$mod,
-			static::CONTENT_TYPE,
-			"'$this->name'"
-		);
-	}
-
-
-	/** @internal */
-	public function prepare(): void
-	{
-	}
-
-
-	/**
-	 * @internal
-	 * @return mixed[]
-	 */
-	public function main(): array
-	{
-		return [];
 	}
 
 
@@ -285,220 +317,78 @@ class Template
 
 
 	/**
-	 * Renders block.
-	 * @param  mixed[]  $params
-	 * @param  string|\Closure|null  $mod  content-type name or modifier closure
-	 * @param  int|string  $layer
-	 * @internal
-	 */
-	public function renderBlock(string $name, array $params, $mod = null, $layer = null): void
-	{
-		$block = $layer
-			? ($this->blocks[$layer][$name] ?? null)
-			: ($this->blocks[self::LAYER_LOCAL][$name] ?? $this->blocks[self::LAYER_TOP][$name] ?? null);
-
-		if (!$block) {
-			$hint = ($t = Latte\Helpers::getSuggestion($this->getBlockNames($layer), $name))
-				? ", did you mean '$t'?"
-				: '.';
-			$name = $layer ? "$layer $name" : $name;
-			throw new Latte\RuntimeException("Cannot include undefined block '$name'$hint");
-		}
-
-		$this->filter(
-			function () use ($block, $params): void { reset($block->functions)($params); },
-			$mod,
-			$block->contentType,
-			"block $name"
-		);
-	}
-
-
-	/**
-	 * Renders parent block.
-	 * @param  mixed[]  $params
-	 * @internal
-	 */
-	public function renderBlockParent(string $name, array $params): void
-	{
-		$block = $this->blocks[self::LAYER_LOCAL][$name] ?? $this->blocks[self::LAYER_TOP][$name] ?? null;
-		if (!$block || ($function = next($block->functions)) === false) {
-			throw new Latte\RuntimeException("Cannot include undefined parent block '$name'.");
-		}
-		$function($params);
-		prev($block->functions);
-	}
-
-
-	/**
 	 * Creates block if doesn't exist and checks if content type is the same.
-	 * @param  callable[]  $functions
-	 * @param  int|string  $layer
+	 * @param  list<\Closure>  $functions
 	 * @internal
 	 */
-	protected function addBlock(string $name, string $contentType, array $functions, $layer = null): void
+	protected function addBlock(
+		string $name,
+		string $contentType,
+		array $functions,
+		int|string|null $layer = null,
+	): void
 	{
-		$block = &$this->blocks[$layer ?? self::LAYER_TOP][$name];
-		$block = $block ?? new Block;
+		$block = &$this->blocks[$layer ?? self::LayerTop][$name];
+		$block ??= new Block;
 		if ($block->contentType === null) {
 			$block->contentType = $contentType;
 
-		} elseif ($block->contentType !== $contentType) {
+		} elseif (!Escaper::canBeOverridden($contentType, $block->contentType)) {
 			throw new Latte\RuntimeException(sprintf(
 				"Overridden block $name with content type %s by incompatible type %s.",
 				strtoupper($contentType),
-				strtoupper($block->contentType)
+				strtoupper($block->contentType),
 			));
 		}
 
-		$block->functions = array_merge($block->functions, $functions);
+		$block->functions = [...$block->functions, ...$functions];
 	}
 
 
-	/**
-	 * @param  string|\Closure|null  $mod  content-type name or modifier closure
-	 */
-	private function filter(callable $function, $mod, string $contentType, string $name): void
+	public function hasBlock(string $name): bool
 	{
-		if ($mod === null || $mod === $contentType) {
-			$function();
-
-		} elseif ($mod instanceof \Closure) {
-			echo $mod($this->capture($function), $contentType);
-
-		} elseif ($filter = Filters::getConvertor($contentType, $mod)) {
-			echo $filter($this->capture($function));
-
-		} else {
-			throw new Latte\RuntimeException(sprintf(
-				"Including $name with content type %s into incompatible type %s.",
-				strtoupper($contentType),
-				strtoupper($mod)
-			));
-		}
+		return isset($this->blocks[self::LayerLocal][$name]) || isset($this->blocks[self::LayerTop][$name]);
 	}
 
 
-	/**
-	 * Captures output to string.
-	 * @internal
-	 */
-	public function capture(callable $function): string
+	/** @return list<string> */
+	public function getBlockNames(int|string $layer = self::LayerTop): array
 	{
-		try {
-			ob_start(function () {});
-			$function();
-			return ob_get_clean();
-		} catch (\Throwable $e) {
-			ob_end_clean();
-			throw $e;
-		}
+		return array_keys($this->blocks[$layer] ?? []);
 	}
 
 
-	/**
-	 * @param  int|string  $staticId
-	 */
-	private function initBlockLayer($staticId, ?int $destId = null): void
+	private function initBlockLayer(int|string $staticId, ?int $destId = null): void
 	{
-		$destId = $destId ?? $staticId;
+		$destId ??= $staticId;
 		$this->blocks[$destId] = [];
-		foreach (static::BLOCKS[$staticId] ?? [] as $nm => $info) {
-			[$method, $contentType] = is_array($info) ? $info : [$info, static::CONTENT_TYPE];
-			$this->addBlock($nm, $contentType, [[$this, $method]], $destId);
+		foreach (static::Blocks[$staticId] ?? [] as $nm => $info) {
+			[$method, $contentType] = is_array($info) ? $info : [$info, static::ContentType];
+			$this->addBlock($nm, $contentType, [$this->$method(...)], $destId);
 		}
 	}
 
 
+	/** @param array<string, mixed> $vars */
 	protected function enterBlockLayer(int $staticId, array $vars): void
 	{
-		$this->blockStack[] = $this->blocks[self::LAYER_TOP];
-		$this->initBlockLayer($staticId, self::LAYER_TOP);
+		$this->blockStack[] = $this->blocks[self::LayerTop];
+		$this->initBlockLayer($staticId, self::LayerTop);
 		$this->varStack[] = $vars;
 	}
 
 
 	protected function copyBlockLayer(): void
 	{
-		foreach (end($this->blockStack) as $nm => $block) {
-			$this->addBlock($nm, $block->contentType, $block->functions);
+		foreach (end($this->blockStack) ?: [] as $nm => $block) {
+			$this->addBlock($nm, $block->contentType ?? static::ContentType, $block->functions);
 		}
 	}
 
 
 	protected function leaveBlockLayer(): void
 	{
-		$this->blocks[self::LAYER_TOP] = array_pop($this->blockStack);
+		$this->blocks[self::LayerTop] = array_pop($this->blockStack) ?? [];
 		array_pop($this->varStack);
-	}
-
-
-	public function hasBlock(string $name): bool
-	{
-		return isset($this->blocks[self::LAYER_LOCAL][$name]) || isset($this->blocks[self::LAYER_TOP][$name]);
-	}
-
-
-	/********************* policy ****************d*g**/
-
-
-	/**
-	 * @param  mixed  $callable
-	 * @return mixed
-	 * @internal
-	 */
-	protected function call($callable)
-	{
-		if (!is_callable($callable)) {
-			throw new Latte\SecurityViolationException('Invalid callable.');
-		} elseif (is_string($callable)) {
-			$parts = explode('::', $callable);
-			$allowed = count($parts) === 1
-				? $this->policy->isFunctionAllowed($parts[0])
-				: $this->policy->isMethodAllowed(...$parts);
-		} elseif (is_array($callable)) {
-			$allowed = $this->policy->isMethodAllowed(is_object($callable[0]) ? get_class($callable[0]) : $callable[0], $callable[1]);
-		} elseif (is_object($callable)) {
-			$allowed = $callable instanceof \Closure
-				? true
-				: $this->policy->isMethodAllowed(get_class($callable), '__invoke');
-		} else {
-			$allowed = false;
-		}
-
-		if (!$allowed) {
-			is_callable($callable, false, $text);
-			throw new Latte\SecurityViolationException("Calling $text() is not allowed.");
-		}
-		return $callable;
-	}
-
-
-	/**
-	 * @param  mixed  $obj
-	 * @param  mixed  $prop
-	 * @return mixed
-	 * @internal
-	 */
-	protected function prop($obj, $prop)
-	{
-		$class = is_object($obj) ? get_class($obj) : $obj;
-		if (is_string($class) && !$this->policy->isPropertyAllowed($class, (string) $prop)) {
-			throw new Latte\SecurityViolationException("Access to '$prop' property on a $class object is not allowed.");
-		}
-		return $obj;
-	}
-
-
-	/**
-	 * @return mixed
-	 */
-	public function &__get(string $name)
-	{
-		if ($name === 'blocks') { // compatibility with nette/application < 3.0.8
-			$tmp = static::BLOCKS[self::LAYER_TOP] ?? [];
-			return $tmp;
-		}
-		throw new \LogicException('Attempt to read undeclared property ' . self::class . '::$' . $name);
 	}
 }

@@ -1,40 +1,39 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\DI;
+
+use function count, is_array, sprintf;
 
 
 /**
- * Autowiring.
+ * Resolves service names by type for autowiring.
  */
 class Autowiring
 {
-	private ContainerBuilder $builder;
-
-	/** @var array[]  type => services, used by getByType() */
+	/** @var array<class-string, list<string>>  type => service names */
 	private array $highPriority = [];
 
-	/** @var array[]  type => services, used by findByType() */
+	/** @var array<class-string, list<string>>  type => service names */
 	private array $lowPriority = [];
 
-	/** @var string[] of classes excluded from autowiring */
+	/** @var array<class-string, class-string> */
 	private array $excludedClasses = [];
 
 
-	public function __construct(ContainerBuilder $builder)
-	{
-		$this->builder = $builder;
+	public function __construct(
+		private readonly ContainerBuilder $builder,
+	) {
 	}
 
 
 	/**
 	 * Resolves service name by type.
+	 * @param class-string  $type
 	 * @return ($throw is true ? string : ?string)
 	 * @throws MissingServiceException when not found
 	 * @throws ServiceCreationException when multiple found
@@ -46,7 +45,10 @@ class Autowiring
 		if (empty($types[$type])) {
 			if ($throw) {
 				if (!class_exists($type) && !interface_exists($type)) {
-					throw new MissingServiceException(sprintf("Service of type '%s' not found. Check the class name because it cannot be found.", $type));
+					throw new MissingServiceException(sprintf(
+						"Service of type '%s' not found. Check the class name because it cannot be found.",
+						$type,
+					));
 				}
 
 				throw new MissingServiceException(sprintf('Service of type %s not found. Did you add it to configuration file?', $type));
@@ -74,13 +76,14 @@ class Autowiring
 
 	/**
 	 * Gets the service names and definitions of the specified type.
-	 * @return Definitions\Definition[]  service name is key
+	 * @param class-string  $type
+	 * @return array<string, Definition>  service name => definition
 	 */
 	public function findByType(string $type): array
 	{
 		$type = Helpers::normalizeClass($type);
 		$definitions = $this->builder->getDefinitions();
-		$names = array_merge($this->highPriority[$type] ?? [], $this->lowPriority[$type] ?? []);
+		$names = [...$this->highPriority[$type] ?? [], ...$this->lowPriority[$type] ?? []];
 		$res = [];
 		foreach ($names as $name) {
 			$res[$name] = $definitions[$name];
@@ -91,7 +94,8 @@ class Autowiring
 
 
 	/**
-	 * @param  string[]  $types
+	 * Excludes classes and their ancestors from autowiring lookup.
+	 * @param array<class-string>  $types
 	 */
 	public function addExcludedClasses(array $types): void
 	{
@@ -104,12 +108,19 @@ class Autowiring
 	}
 
 
+	/**
+	 * Returns low-priority and high-priority type-to-service-names maps.
+	 * @return array{array<class-string, list<string>>, array<class-string, list<string>>}
+	 */
 	public function getClassList(): array
 	{
 		return [$this->lowPriority, $this->highPriority];
 	}
 
 
+	/**
+	 * Rebuilds the type-to-service-names index from current definitions.
+	 */
 	public function rebuild(): void
 	{
 		$this->lowPriority = $this->highPriority = $preferred = [];
@@ -142,7 +153,7 @@ class Autowiring
 					foreach ($autowired as $autowiredType) {
 						if (is_a($parent, $autowiredType, allow_string: true)) {
 							if (empty($preferred[$parent]) && isset($this->highPriority[$parent])) {
-								$this->lowPriority[$parent] = array_merge($this->lowPriority[$parent] ?? [], $this->highPriority[$parent]);
+								$this->lowPriority[$parent] = [...$this->lowPriority[$parent] ?? [], ...$this->highPriority[$parent]];
 								$this->highPriority[$parent] = [];
 							}
 

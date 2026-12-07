@@ -1,16 +1,14 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\DI\Definitions;
 
 use Nette;
-use Nette\DI\PhpGenerator;
+use Nette\DI\{Definition, PhpGenerator};
 
 
 /**
@@ -36,10 +34,9 @@ final class ImportedDefinition extends Definition
 
 	public function generateMethod(Nette\PhpGenerator\Method $method, PhpGenerator $generator): void
 	{
-		$method->setReturnType('void')
-			->setBody(
-				'throw new Nette\\DI\\ServiceCreationException(?);',
-				["Unable to create imported service '{$this->getName()}', it must be added using addService()"],
-			);
+		$method->setBody(
+			'throw new Nette\DI\ServiceCreationException(?);',
+			["Unable to create imported service '{$this->getName()}', it must be added using addService()"],
+		);
 	}
 }

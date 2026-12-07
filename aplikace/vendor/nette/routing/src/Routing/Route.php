@@ -1,22 +1,19 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Routing;
 
 use Nette;
 use Nette\Utils\Strings;
-use function array_key_exists, is_array, count, strlen;
+use function array_key_exists, count, ini_get, is_array, is_object, is_scalar, is_string, strlen;
 
 
 /**
- * The bidirectional route is responsible for mapping
- * HTTP request to an array for dispatch and vice-versa.
+ * Bidirectional route mapping between HTTP requests and parameter arrays using a URL mask.
  */
 class Route implements Router
 {
@@ -65,6 +62,7 @@ class Route implements Router
 		InPath = 1, // in brackets is default value = null
 		Constant = 2;
 
+	/** @var array<string, array<string, mixed>> */
 	protected array $defaultMeta = [
 		'#' => [ // default style for path parameters
 			self::Pattern => '[^/]+',
@@ -72,17 +70,19 @@ class Route implements Router
 		],
 	];
 
-	private string $mask;
+	/** @var list<string> */
 	private array $sequence;
 
 	/** regular expression pattern */
 	private string $re;
 
-	/** @var string[]  parameter aliases in regular expression */
+	/** @var array<string, string> parameter aliases in regular expression */
 	private array $aliases = [];
 
-	/** @var array of [value & fixity, filterIn, filterOut] */
+	/** @var array<string, array<string, mixed>> of [value & fixity, filterIn, filterOut] */
 	private array $metadata = [];
+
+	/** @var array<string, string> */
 	private array $xlat = [];
 
 	/** Host, Path, Relative */
@@ -93,35 +93,35 @@ class Route implements Router
 
 
 	/**
-	 * @param  string  $mask  e.g. '<presenter>/<action>/<id \d{1,3}>'
+	 * @param array<string, mixed>  $metadata default values or metadata
 	 */
-	public function __construct(string $mask, array $metadata = [])
-	{
-		$this->mask = $mask;
+	public function __construct(
+		/** e.g. '<presenter>/<action>/<id \d{1,3}>' */
+		private string $mask,
+		array $metadata = [],
+	) {
 		$this->metadata = $this->normalizeMetadata($metadata);
 		$this->parseMask($this->detectMaskType());
 	}
 
 
-	/**
-	 * Returns mask.
-	 */
 	public function getMask(): string
 	{
 		return $this->mask;
 	}
 
 
-	/** @internal */
+	/**
+	 * @internal
+	 * @return array<string, array<string, mixed>>
+	 */
 	protected function getMetadata(): array
 	{
 		return $this->metadata;
 	}
 
 
-	/**
-	 * Returns default values.
-	 */
+	/** @return array<string, mixed> */
 	public function getDefaults(): array
 	{
 		$defaults = [];
@@ -135,7 +135,11 @@ class Route implements Router
 	}
 
 
-	/** @internal */
+	/**
+	 * Returns parameters that must have a specific fixed value for the route to match.
+	 * @internal
+	 * @return array<string, mixed>
+	 */
 	public function getConstantParameters(): array
 	{
 		$res = [];
@@ -149,9 +153,7 @@ class Route implements Router
 	}
 
 
-	/**
-	 * Maps HTTP request to an array.
-	 */
+	/** @return ?array<string, mixed> */
 	public function match(Nette\Http\IRequest $httpRequest): ?array
 	{
 		// combine with precedence: mask (params in URL-path), fixity, query, (post,) defaults
@@ -163,9 +165,7 @@ class Route implements Router
 		if ($this->type === self::Host) {
 			$host = $url->getHost();
 			$path = '//' . $host . $url->getPath();
-			$parts = ip2long($host)
-				? [$host]
-				: array_reverse(explode('.', $host));
+			$parts = self::hostParts($host);
 			$re = strtr($re, [
 				'/%basePath%/' => preg_quote($url->getBasePath(), '#'),
 				'%tld%' => preg_quote($parts[0], '#'),
@@ -176,7 +176,7 @@ class Route implements Router
 
 		} elseif ($this->type === self::Relative) {
 			$basePath = $url->getBasePath();
-			if (strncmp($url->getPath(), $basePath, strlen($basePath)) !== 0) {
+			if (!str_starts_with($url->getPath(), $basePath)) {
 				return null;
 			}
 
@@ -235,8 +235,8 @@ class Route implements Router
 			}
 		}
 
-		if (isset($this->metadata[null][self::FilterIn])) {
-			$params = $this->metadata[null][self::FilterIn]($params);
+		if (isset($this->metadata[''][self::FilterIn])) {
+			$params = $this->metadata[''][self::FilterIn]($params);
 			if ($params === null) {
 				return null;
 			}
@@ -246,9 +246,7 @@ class Route implements Router
 	}
 
 
-	/**
-	 * Constructs absolute URL from array.
-	 */
+	/** @param array<string, mixed>  $params */
 	public function constructUrl(array $params, Nette\Http\UrlScript $refUrl): ?string
 	{
 		if (!$this->preprocessParams($params)) {
@@ -269,9 +267,7 @@ class Route implements Router
 
 		} else {
 			$host = $refUrl->getHost();
-			$parts = ip2long($host)
-				? [$host]
-				: array_reverse(explode('.', $host));
+			$parts = self::hostParts($host);
 			$url = strtr($url, [
 				'/%basePath%/' => $refUrl->getBasePath(),
 				'%tld%' => $parts[0],
@@ -286,7 +282,7 @@ class Route implements Router
 		// build query string
 		$params = self::renameKeys($params, $this->xlat);
 		$sep = ini_get('arg_separator.input');
-		$query = http_build_query($params, '', $sep ? $sep[0] : '&');
+		$query = http_build_query(self::objectsToArrays($params), '', $sep ? $sep[0] : '&');
 		if ($query !== '') {
 			$url .= '?' . $query;
 		}
@@ -295,9 +291,10 @@ class Route implements Router
 	}
 
 
+	/** @param array<string, mixed>  $params */
 	private function preprocessParams(array &$params): bool
 	{
-		$filter = $this->metadata[null][self::FilterOut] ?? null;
+		$filter = $this->metadata[''][self::FilterOut] ?? null;
 		if ($filter) {
 			$params = $filter($params);
 			if ($params === null) {
@@ -335,12 +332,17 @@ class Route implements Router
 				return false;
 
 			} elseif (isset($meta[self::FilterOut])) {
+				if (!is_scalar($params[$name]) && $meta[self::FilterOut] === ($this->defaultMeta['#'][self::FilterOut] ?? null)) {
+					return false; // the default filter cannot convert a non-scalar value to a path segment
+				}
+
 				$params[$name] = $meta[self::FilterOut]($params[$name]);
 			}
 
 			if (
 				isset($meta[self::Pattern])
-				&& !preg_match("#(?:{$meta[self::Pattern]})$#DA", rawurldecode((string) $params[$name]))
+				&& (!is_scalar($params[$name])
+					|| !preg_match("#(?:{$meta[self::Pattern]})$#DA", rawurldecode((string) $params[$name])))
 			) {
 				return false; // pattern not match
 			}
@@ -350,6 +352,7 @@ class Route implements Router
 	}
 
 
+	/** @param array<string, mixed>  $params */
 	private function compileUrl(array &$params): ?string
 	{
 		$brackets = [];
@@ -418,6 +421,10 @@ class Route implements Router
 	}
 
 
+	/**
+	 * @param array<string, mixed>  $metadata
+	 * @return array<string, array<string, mixed>>
+	 */
 	private function normalizeMetadata(array $metadata): array
 	{
 		foreach ($metadata as $name => $meta) {
@@ -443,7 +450,7 @@ class Route implements Router
 	private function parseMask(string $path): void
 	{
 		// <parameter-name[=default] [pattern]> or [ or ] or ?...
-		$parts = Strings::split($path, '/<([^<>= ]+)(=[^<> ]*)? *([^<>]*)>|(\[!?|\]|\s*\?.*)/');
+		$parts = Strings::split($path, '/<([^<>= ]+)(=[^<> ]*)? *([^<>]*)>|(\[!?|]|\s*\?.*)/');
 
 		$i = count($parts) - 1;
 		if ($i === 0) {
@@ -564,6 +571,7 @@ class Route implements Router
 	}
 
 
+	/** @param list<string>  $parts */
 	private function parseQuery(array $parts): bool
 	{
 		$query = $parts[count($parts) - 2] ?? '';
@@ -600,7 +608,10 @@ class Route implements Router
 
 
 	/**
-	 * Rename keys in array.
+	 * Renames keys in array according to the translation table.
+	 * @param array<string, mixed>  $arr
+	 * @param array<string, string>  $xlat
+	 * @return array<string, mixed>
 	 */
 	private static function renameKeys(array $arr, array $xlat): array
 	{
@@ -624,10 +635,49 @@ class Route implements Router
 
 
 	/**
-	 * Url encode.
+	 * Converts objects to arrays of their public properties, as http_build_query() did on its own before PHP 8.6.
+	 * @internal
+	 * @param array<mixed>  $arr
+	 * @return array<mixed>
+	 */
+	public static function objectsToArrays(array $arr): array
+	{
+		foreach ($arr as &$v) {
+			if (is_object($v)) {
+				$v = get_object_vars($v);
+			}
+			if (is_array($v)) {
+				$v = self::objectsToArrays($v);
+			}
+		}
+
+		return $arr;
+	}
+
+
+	/**
+	 * Splits a host into parts for %tld%/%domain%/%sld% wildcards; IP addresses are kept whole.
+	 * @internal
+	 * @return non-empty-list<string>
+	 */
+	public static function hostParts(string $host): array
+	{
+		return str_starts_with($host, '[') || ip2long($host) !== false // [IPv6] or IPv4
+			? [$host]
+			: array_reverse(explode('.', $host));
+	}
+
+
+	/**
+	 * Encodes a parameter value for use in a URL path segment, leaving allowed characters unencoded.
 	 */
 	public static function param2path(string $s): string
 	{
-		return str_replace('%2F', '/', rawurlencode($s));
+		// segment + "/", see https://datatracker.ietf.org/doc/html/rfc3986#appendix-A
+		return (string) preg_replace_callback(
+			'#[^\w.~!$&\'()*+,;=:@/-]#',
+			fn($m) => rawurlencode($m[0]),
+			$s,
+		);
 	}
 }

@@ -1,11 +1,9 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
-
-declare(strict_types=1);
 
 namespace Nette\Bootstrap\Extensions;
 
@@ -14,7 +12,7 @@ use Nette\Schema\Expect;
 
 
 /**
- * Constant definitions.
+ * Defines PHP constants from configuration.
  */
 final class ConstantsExtension extends Nette\DI\CompilerExtension
 {
@@ -27,9 +25,9 @@ final class ConstantsExtension extends Nette\DI\CompilerExtension
 	}
 
 
-	public function loadConfiguration()
+	public function loadConfiguration(): void
 	{
-		foreach ($this->getConfig() as $name => $value) {
+		foreach ((array) $this->config as $name => $value) {
 			$this->initialization->addBody('define(?, ?);', [$name, $value]);
 		}
 	}

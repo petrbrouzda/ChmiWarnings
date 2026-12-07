@@ -1,19 +1,21 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Bootstrap;
 
 use Composer\Autoload\ClassLoader;
+use Composer\InstalledVersions;
 use Latte;
 use Nette;
 use Nette\DI;
+use Nette\DI\Definitions\Statement;
 use Tracy;
+use function is_array, is_string;
+use const PHP_RELEASE_VERSION, PHP_SAPI, PHP_VERSION_ID;
 
 
 /**
@@ -26,13 +28,17 @@ class Configurator
 	/** @deprecated  use Configurator::CookieSecret */
 	public const COOKIE_SECRET = self::CookieSecret;
 
-
-	/** @var callable[]  function (Configurator $sender, DI\Compiler $compiler); Occurs after the compiler is created */
+	/** @var array<callable(static, DI\Compiler): void>  Occurs after the compiler is created */
 	public array $onCompile = [];
 
+	/** @var array<string, class-string<DI\CompilerExtension>|array{class-string<DI\CompilerExtension>, list<mixed>}> */
 	public array $defaultExtensions = [
-		'application' => [Nette\Bridges\ApplicationDI\ApplicationExtension::class, ['%debugMode%', ['%appDir%'], '%tempDir%/cache/nette.application']],
-		'cache' => [Nette\Bridges\CacheDI\CacheExtension::class, ['%tempDir%']],
+		'application' => [
+			Nette\Bridges\ApplicationDI\ApplicationExtension::class,
+			['%debugMode%', ['%appDir%'], '%tempDir%/cache/nette.application'],
+		],
+		'assets' => [Nette\Bridges\AssetsDI\DIExtension::class, ['%baseUrl%', '%wwwDir%', '%debugMode%']],
+		'cache' => [Nette\Bridges\CacheDI\CacheExtension::class, ['%tempDir%/cache']],
 		'constants' => Extensions\ConstantsExtension::class,
 		'database' => [Nette\Bridges\DatabaseDI\DatabaseExtension::class, ['%debugMode%']],
 		'decorator' => Nette\DI\Extensions\DecoratorExtension::class,
@@ -42,7 +48,7 @@ class Configurator
 		'http' => [Nette\Bridges\HttpDI\HttpExtension::class, ['%consoleMode%']],
 		'inject' => Nette\DI\Extensions\InjectExtension::class,
 		'latte' => [Nette\Bridges\ApplicationDI\LatteExtension::class, ['%tempDir%/cache/latte', '%debugMode%']],
-		'mail' => Nette\Bridges\MailDI\MailExtension::class,
+		'mail' => [Nette\Bridges\MailDI\MailExtension::class, ['%debugMode%']],
 		'php' => Extensions\PhpExtension::class,
 		'routing' => [Nette\Bridges\ApplicationDI\RoutingExtension::class, ['%debugMode%']],
 		'search' => [Nette\DI\Extensions\SearchExtension::class, ['%tempDir%/cache/nette.search']],
@@ -51,7 +57,7 @@ class Configurator
 		'tracy' => [Tracy\Bridges\Nette\TracyExtension::class, ['%debugMode%', '%consoleMode%']],
 	];
 
-	/** @var string[] of classes which shouldn't be autowired */
+	/** @var list<class-string>  classes which shouldn't be autowired */
 	public array $autowireExcludedClasses = [
 		\ArrayAccess::class,
 		\Countable::class,
@@ -60,22 +66,31 @@ class Configurator
 		\Traversable::class,
 	];
 
+	/** @var array<string, mixed> */
 	protected array $staticParameters;
+
+	/** @var array<string, mixed> */
 	protected array $dynamicParameters = [];
+
+	/** @var array<string, object> */
 	protected array $services = [];
 
-	/** @var array<string|array> */
+	/** @var list<string|array<string, mixed>> */
 	protected array $configs = [];
+
+	/** @var array<string, mixed> */
+	private array $defaultParameters;
 
 
 	public function __construct()
 	{
-		$this->staticParameters = $this->getDefaultParameters();
+		$this->defaultParameters = $this->staticParameters = $this->getDefaultParameters();
 	}
 
 
 	/**
-	 * Set parameter %debugMode%.
+	 * Sets the %debugMode% parameter.
+	 * @param  bool|string|list<string>  $value  IP addresses or computer names whitelist, or true/false
 	 */
 	public function setDebugMode(bool|string|array $value): static
 	{
@@ -83,9 +98,10 @@ class Configurator
 			$value = static::detectDebugMode($value);
 		}
 
-		$this->staticParameters['debugMode'] = $value;
-		$this->staticParameters['productionMode'] = !$this->staticParameters['debugMode']; // compatibility
-		return $this;
+		return $this->addStaticParameters([
+			'debugMode' => $value,
+			'productionMode' => !$value, // compatibility
+		]);
 	}
 
 
@@ -100,8 +116,7 @@ class Configurator
 	 */
 	public function setTempDirectory(string $path): static
 	{
-		$this->staticParameters['tempDir'] = $path;
-		return $this;
+		return $this->addStaticParameters(['tempDir' => $path]);
 	}
 
 
@@ -116,7 +131,10 @@ class Configurator
 	}
 
 
-	/** @deprecated use addStaticParameters() */
+	/**
+	 * @deprecated use addStaticParameters()
+	 * @param  array<string, mixed>  $params
+	 */
 	public function addParameters(array $params): static
 	{
 		return $this->addStaticParameters($params);
@@ -124,17 +142,20 @@ class Configurator
 
 
 	/**
-	 * Adds new static parameters.
+	 * Adds static parameters.
+	 * @param  array<string, mixed>  $params
 	 */
 	public function addStaticParameters(array $params): static
 	{
 		$this->staticParameters = DI\Config\Helpers::merge($params, $this->staticParameters);
+		$this->defaultParameters = array_diff_key($this->defaultParameters, $params);
 		return $this;
 	}
 
 
 	/**
-	 * Adds new dynamic parameters.
+	 * Adds dynamic parameters.
+	 * @param  array<string, mixed>  $params
 	 */
 	public function addDynamicParameters(array $params): static
 	{
@@ -144,7 +165,8 @@ class Configurator
 
 
 	/**
-	 * Add instances of services.
+	 * Adds service instances.
+	 * @param  array<string, object>  $services
 	 */
 	public function addServices(array $services): static
 	{
@@ -153,6 +175,7 @@ class Configurator
 	}
 
 
+	/** @return array<string, mixed> */
 	protected function getDefaultParameters(): array
 	{
 		$trace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS);
@@ -161,17 +184,26 @@ class Configurator
 		$loaderRc = class_exists(ClassLoader::class)
 			? new \ReflectionClass(ClassLoader::class)
 			: null;
+		$rootDir = class_exists(InstalledVersions::class)
+			? rtrim(Nette\Utils\FileSystem::normalizePath(InstalledVersions::getRootPackage()['install_path']), '\/')
+			: null;
+		$baseUrl = new Statement('trim($this->getByType(?)->getUrl()->getBaseUrl(), "/")', [Nette\Http\IRequest::class]);
 		return [
 			'appDir' => isset($trace[1]['file']) ? dirname($trace[1]['file']) : null,
 			'wwwDir' => isset($last['file']) ? dirname($last['file']) : null,
 			'vendorDir' => $loaderRc ? dirname($loaderRc->getFileName(), 2) : null,
+			'rootDir' => $rootDir,
 			'debugMode' => $debugMode,
 			'productionMode' => !$debugMode,
 			'consoleMode' => PHP_SAPI === 'cli',
+			'baseUrl' => $baseUrl,
 		];
 	}
 
 
+	/**
+	 * Enables Tracy debugger and configures it for the current mode.
+	 */
 	public function enableTracy(?string $logDirectory = null, ?string $email = null): void
 	{
 		if (!class_exists(Tracy\Debugger::class)) {
@@ -195,6 +227,7 @@ class Configurator
 
 
 	/**
+	 * Creates RobotLoader for automatic class discovery and caching.
 	 * @throws Nette\NotSupportedException if RobotLoader is not available
 	 */
 	public function createRobotLoader(): Nette\Loaders\RobotLoader
@@ -217,7 +250,8 @@ class Configurator
 
 
 	/**
-	 * Adds configuration file.
+	 * Adds a configuration file path or configuration array.
+	 * @param  string|array<string, mixed>  $config
 	 */
 	public function addConfig(string|array $config): static
 	{
@@ -247,6 +281,7 @@ class Configurator
 
 	/**
 	 * Loads system DI container class and returns its name.
+	 * @return class-string<DI\Container>
 	 */
 	public function loadContainer(): string
 	{
@@ -255,7 +290,7 @@ class Configurator
 			$this->staticParameters['debugMode'],
 		);
 		return $loader->load(
-			[$this, 'generateContainer'],
+			$this->generateContainer(...),
 			$this->generateContainerKey(),
 		);
 	}
@@ -269,6 +304,8 @@ class Configurator
 		$loader = $this->createLoader();
 		$loader->setParameters($this->staticParameters);
 
+		$compiler->addConfig(['parameters' => DI\Helpers::escape($this->defaultParameters)]);
+
 		foreach ($this->configs as $config) {
 			if (is_string($config)) {
 				$compiler->loadConfig($config, $loader);
@@ -277,8 +314,9 @@ class Configurator
 			}
 		}
 
-		$compiler->addConfig(['parameters' => DI\Helpers::escape($this->staticParameters)]);
-		$compiler->setDynamicParameterNames(array_keys($this->dynamicParameters));
+		$explicit = array_diff_key($this->staticParameters, $this->defaultParameters);
+		$compiler->addConfig(['parameters' => DI\Helpers::escape($explicit)]);
+		$compiler->setDynamicParameterNames([...array_keys($this->dynamicParameters), 'baseUrl']);
 
 		$builder = $compiler->getContainerBuilder();
 		$builder->addExcludedClasses($this->autowireExcludedClasses);
@@ -303,15 +341,17 @@ class Configurator
 	}
 
 
+	/** @return list<mixed> */
 	protected function generateContainerKey(): array
 	{
 		return [
 			$this->staticParameters,
+			array_diff_key($this->staticParameters, $this->defaultParameters),
 			array_keys($this->dynamicParameters),
 			$this->configs,
 			PHP_VERSION_ID - PHP_RELEASE_VERSION, // minor PHP version
 			class_exists(ClassLoader::class) // composer update
-				? filemtime((new \ReflectionClass(ClassLoader::class))->getFilename())
+				? filemtime((new \ReflectionClass(ClassLoader::class))->getFileName())
 				: null,
 		];
 	}
@@ -329,13 +369,11 @@ class Configurator
 	}
 
 
-	/********************* tools ****************d*g**/
-
-
 	/**
-	 * Detects debug mode by IP addresses or computer names whitelist detection.
+	 * Detects debug mode based on IP address or computer name matching.
+	 * @param  string|list<string>|null  $list  IP addresses or computer names whitelist
 	 */
-	public static function detectDebugMode(string|array $list = null): bool
+	public static function detectDebugMode(string|array|null $list = null): bool
 	{
 		$addr = $_SERVER['REMOTE_ADDR'] ?? php_uname('n');
 		$secret = is_string($_COOKIE[self::CookieSecret] ?? null)
@@ -347,7 +385,6 @@ class Configurator
 		if (!isset($_SERVER['HTTP_X_FORWARDED_FOR']) && !isset($_SERVER['HTTP_FORWARDED'])) {
 			$list[] = '127.0.0.1';
 			$list[] = '::1';
-			$list[] = '[::1]'; // workaround for PHP < 7.3.4
 		}
 
 		return in_array($addr, $list, true) || in_array("$secret@$addr", $list, true);

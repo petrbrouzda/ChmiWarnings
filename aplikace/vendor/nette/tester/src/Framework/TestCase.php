@@ -1,17 +1,17 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester;
+
+use function count, func_get_args, func_num_args, is_array, is_string, sprintf;
 
 
 /**
- * Single test case.
+ * Base class for xUnit-style test cases with setUp/tearDown hooks and data provider support.
  */
 class TestCase
 {
@@ -22,12 +22,12 @@ class TestCase
 
 	private bool $handleErrors = false;
 
-	/** @var callable|false|null */
+	/** @var (callable(int, string, string, int): bool)|false|null */
 	private $prevErrorHandler = false;
 
 
 	/**
-	 * Runs the test case.
+	 * Runs all test methods in this test case or a specific test method if provided.
 	 */
 	public function run(): void
 	{
@@ -40,7 +40,9 @@ class TestCase
 			array_map(fn(\ReflectionMethod $rm): string => $rm->getName(), (new \ReflectionObject($this))->getMethods()),
 		));
 
-		if (isset($_SERVER['argv']) && ($tmp = preg_filter('#--method=([\w-]+)$#Ai', '$1', $_SERVER['argv']))) {
+		/** @var list<string> $argv */
+		$argv = $_SERVER['argv'] ?? [];
+		if ($argv && ($tmp = preg_filter('#--method=([\w-]+)$#Ai', '$1', $argv))) {
 			$method = reset($tmp);
 			if ($method === self::ListMethods) {
 				$this->sendMethodList($methods);
@@ -53,24 +55,39 @@ class TestCase
 				Environment::skip($e->getMessage());
 			}
 		} else {
+			$failures = [];
 			foreach ($methods as $method) {
 				try {
 					$this->runTest($method);
-					Environment::print(Dumper::color('lime', '√') . " $method");
+					Environment::print(Ansi::colorize('√', 'lime') . " $method");
 				} catch (TestCaseSkippedException $e) {
 					Environment::print("s $method {$e->getMessage()}");
 				} catch (\Throwable $e) {
-					Environment::print(Dumper::color('red', '×') . " $method\n\n");
-					throw $e;
+					Environment::print(Ansi::colorize('×', 'red') . " $method");
+					$failures[] = $e;
 				}
+			}
+
+			if ($failures) {
+				// the rethrown failure determines the exit code, so an error takes precedence over a failed assertion
+				$errors = array_filter($failures, fn(\Throwable $e): bool => !$e instanceof AssertException);
+				$rethrown = end($errors) ?: end($failures);
+				foreach ($failures as $failure) {
+					if ($failure !== $rethrown) {
+						Environment::print("\n" . Dumper::dumpException($failure));
+					}
+				}
+
+				Environment::print("\n");
+				throw $rethrown;
 			}
 		}
 	}
 
 
 	/**
-	 * Runs the test method.
-	 * @param  array  $args  test method parameters (dataprovider bypass)
+	 * Runs a single test method, resolving data providers and handling errors.
+	 * @param  ?array<string, mixed>  $args  if provided, bypasses data provider and uses these arguments directly
 	 */
 	public function runTest(string $method, ?array $args = null): void
 	{
@@ -85,22 +102,14 @@ class TestCase
 			throw new TestCaseException("Method {$method->getName()} is not public. Make it public or rename it.");
 		}
 
-		$info = Helpers::parseDocComment((string) $method->getDocComment()) + ['throws' => null];
-
-		if ($info['throws'] === '') {
-			throw new TestCaseException("Missing class name in @throws annotation for {$method->getName()}().");
-		} elseif (is_array($info['throws'])) {
-			throw new TestCaseException("Annotation @throws for {$method->getName()}() can be specified only once.");
-		} else {
-			$throws = is_string($info['throws']) ? preg_split('#\s+#', $info['throws'], 2) : [];
-		}
+		[$throws, $dataproviders] = $this->resolveTestMeta($method);
 
 		$data = $args === null
-			? $this->prepareTestData($method, (array) ($info['dataprovider'] ?? []))
+			? $this->prepareTestData($method, $dataproviders)
 			: [$args];
 
 		if ($this->prevErrorHandler === false) {
-			$this->prevErrorHandler = set_error_handler(function (int $severity): ?bool {
+			$this->prevErrorHandler = set_error_handler(function (int $severity): bool {
 				if ($this->handleErrors && ($severity & error_reporting()) === $severity) {
 					$this->handleErrors = false;
 					$this->silentTearDown();
@@ -112,6 +121,8 @@ class TestCase
 			});
 		}
 
+		$object = $method->isStatic() ? null : $this;
+
 		foreach ($data as $k => $params) {
 			try {
 				$this->setUp();
@@ -119,15 +130,15 @@ class TestCase
 				$this->handleErrors = true;
 				$params = array_values($params);
 				try {
-					if ($info['throws']) {
-						$e = Assert::error(function () use ($method, $params): void {
-							[$this, $method->getName()](...$params);
+					if ($throws) {
+						$e = Assert::error(function () use ($method, $object, $params): void {
+							$method->invoke($object, ...$params);
 						}, ...$throws);
 						if ($e instanceof AssertException) {
 							throw $e;
 						}
 					} else {
-						[$this, $method->getName()](...$params);
+						$method->invoke($object, ...$params);
 					}
 				} catch (\Throwable $e) {
 					$this->handleErrors = false;
@@ -152,20 +163,60 @@ class TestCase
 	}
 
 
-	protected function getData(string $provider)
+	/**
+	 * Resolves @throws and @dataProvider metadata for a method; #[Throws]/#[DataProvider] attributes
+	 * take precedence over the docblock.
+	 * @return array{?array<int, string|int>, string[]}  [throws (class + optional message), data providers]
+	 */
+	private function resolveTestMeta(\ReflectionMethod $method): array
+	{
+		$name = $method->getName();
+		$info = Helpers::parseDocComment((string) $method->getDocComment());
+
+		$attrs = $method->getAttributes(Attributes\Throws::class);
+		if ($attrs) {
+			if (count($attrs) > 1) {
+				throw new TestCaseException("Attribute #[Throws] for $name() can be specified only once.");
+			}
+
+			$throws = $attrs[0]->newInstance();
+			$throws = $throws->message === null ? [$throws->class] : [$throws->class, $throws->message];
+		} elseif (!isset($info['throws'])) {
+			$throws = null;
+		} elseif ($info['throws'] === '') {
+			throw new TestCaseException("Missing class name in @throws annotation for $name().");
+		} elseif (is_array($info['throws'])) {
+			throw new TestCaseException("Annotation @throws for $name() can be specified only once.");
+		} else {
+			$throws = preg_split('#\s+#', $info['throws'], 2);
+		}
+
+		$attrs = $method->getAttributes(Attributes\DataProvider::class);
+		$dataproviders = $attrs
+			? array_map(function (\ReflectionAttribute $attr): string {
+				$dp = $attr->newInstance();
+				return $dp->query === '' ? $dp->provider : "$dp->provider $dp->query";
+			}, $attrs)
+			: (array) ($info['dataprovider'] ?? []);
+
+		return [$throws, $dataproviders];
+	}
+
+
+	protected function getData(string $provider): mixed
 	{
 		if (!str_contains($provider, '.')) {
 			return $this->$provider();
 		} else {
 			$rc = new \ReflectionClass($this);
-			[$file, $query] = DataProvider::parseAnnotation($provider, $rc->getFileName());
+			[$file, $query] = DataProvider::parseAnnotation($provider, (string) $rc->getFileName());
 			return DataProvider::load($file, $query);
 		}
 	}
 
 
 	/**
-	 * This method is called before a test is executed.
+	 * Setup logic to be executed before each test method. Override in subclasses for specific behaviors.
 	 * @return void
 	 */
 	protected function setUp()
@@ -174,7 +225,7 @@ class TestCase
 
 
 	/**
-	 * This method is called after a test is executed.
+	 * Teardown logic to be executed after each test method. Override in subclasses to release resources.
 	 * @return void
 	 */
 	protected function tearDown()
@@ -182,12 +233,15 @@ class TestCase
 	}
 
 
+	/**
+	 * Runs tearDown() while suppressing all errors and exceptions.
+	 */
 	private function silentTearDown(): void
 	{
-		set_error_handler(fn() => null);
+		set_error_handler(fn() => true);
 		try {
 			$this->tearDown();
-		} catch (\Throwable $e) {
+		} catch (\Throwable) {
 		}
 
 		restore_error_handler();
@@ -195,20 +249,24 @@ class TestCase
 
 
 	/**
-	 * Skips the test.
+	 * Skips the current test with an optional reason message.
 	 */
-	protected function skip(string $message = ''): void
+	protected function skip(string $message = ''): never
 	{
 		throw new TestCaseSkippedException($message);
 	}
 
 
+	/**
+	 * Prints the list of test methods to stdout for the runner to discover.
+	 * @param string[]  $methods
+	 */
 	private function sendMethodList(array $methods): void
 	{
 		Environment::$checkAssertions = false;
 		header('Content-Type: text/plain');
 		echo "\n";
-		echo 'TestCase:' . static::class . "\n";
+		echo 'TestCase:' . get_debug_type($this) . "\n";
 		echo 'Method:' . implode("\nMethod:", $methods) . "\n";
 
 		$dependentFiles = [];
@@ -230,6 +288,11 @@ class TestCase
 	}
 
 
+	/**
+	 * Builds the list of argument sets for a test method from its data providers.
+	 * @param  string[]  $dataprovider
+	 * @return array<array<string, mixed>>
+	 */
 	private function prepareTestData(\ReflectionMethod $method, array $dataprovider): array
 	{
 		$data = $defaultParams = [];
@@ -246,6 +309,7 @@ class TestCase
 				throw new TestCaseException("Data provider $provider() doesn't return array or Traversable.");
 			}
 
+			$empty = true;
 			foreach ($res as $k => $set) {
 				if (!is_array($set)) {
 					$type = get_debug_type($set);
@@ -253,14 +317,19 @@ class TestCase
 				}
 
 				$data["$i-$k"] = is_string(key($set))
-					? array_merge($defaultParams, $set)
+					? [...$defaultParams, ...$set]
 					: $set;
+				$empty = false;
+			}
+
+			if ($empty) {
+				throw new TestCaseException("Data provider $provider() returned no data sets.");
 			}
 		}
 
 		if (!$dataprovider) {
 			if ($method->getNumberOfRequiredParameters()) {
-				throw new TestCaseException("Method {$method->getName()}() has arguments, but @dataProvider is missing.");
+				throw new TestCaseException("Method {$method->getName()}() has arguments, but no data provider is configured.");
 			}
 
 			$data[] = [];
@@ -270,12 +339,16 @@ class TestCase
 	}
 }
 
-
+/**
+ * Signals a TestCase configuration or runtime error.
+ */
 class TestCaseException extends \Exception
 {
 }
 
-
+/**
+ * Signals that a test method was skipped.
+ */
 class TestCaseSkippedException extends \Exception
 {
 }

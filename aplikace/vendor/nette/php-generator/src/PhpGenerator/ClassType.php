@@ -1,19 +1,18 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\PhpGenerator;
 
 use Nette;
+use function func_num_args;
 
 
 /**
- * Class description.
+ * Definition of a class with properties, methods, constants, traits and PHP attributes.
  */
 final class ClassType extends ClassLike
 {
@@ -22,7 +21,7 @@ final class ClassType extends ClassLike
 	use Traits\PropertiesAware;
 	use Traits\TraitsAware;
 
-	/** @deprecated */
+	#[\Deprecated]
 	public const
 		TYPE_CLASS = 'class',
 		TYPE_INTERFACE = 'interface',
@@ -34,58 +33,16 @@ final class ClassType extends ClassLike
 	private ?string $extends = null;
 	private bool $readOnly = false;
 
-	/** @var string[] */
+	/** @var list<string> */
 	private array $implements = [];
 
 
-	/** @deprecated  create object using 'new Nette\PhpGenerator\ClassType' */
-	public static function class(?string $name): self
+	public function __construct(?string $name = null)
 	{
-		trigger_error(__METHOD__ . "() is deprecated, create object using 'new Nette\\PhpGenerator\\ClassType", E_USER_DEPRECATED);
-		return new self($name);
-	}
-
-
-	/** @deprecated  create object using 'new Nette\PhpGenerator\InterfaceType' */
-	public static function interface(string $name): InterfaceType
-	{
-		trigger_error(__METHOD__ . "() is deprecated, create object using 'new Nette\\PhpGenerator\\InterfaceType'", E_USER_DEPRECATED);
-		return new InterfaceType($name);
-	}
-
-
-	/** @deprecated  create object using 'new Nette\PhpGenerator\TraitType' */
-	public static function trait(string $name): TraitType
-	{
-		trigger_error(__METHOD__ . "() is deprecated, create object using 'new Nette\\PhpGenerator\\TraitType'", E_USER_DEPRECATED);
-		return new TraitType($name);
-	}
-
-
-	/** @deprecated  create object using 'new Nette\PhpGenerator\EnumType' */
-	public static function enum(string $name): EnumType
-	{
-		trigger_error(__METHOD__ . "() is deprecated, create object using 'new Nette\\PhpGenerator\\EnumType'", E_USER_DEPRECATED);
-		return new EnumType($name);
-	}
-
-
-	public function __construct(?string $name = null, ?PhpNamespace $namespace = null)
-	{
+		parent::__construct($name ?? 'foo', func_num_args() > 1 ? func_get_arg(1) : null); // backward compatibility
 		if ($name === null) {
-			parent::__construct('foo', $namespace);
 			$this->setName(null);
-		} else {
-			parent::__construct($name, $namespace);
 		}
-	}
-
-
-	/** @deprecated */
-	public function getType(): string
-	{
-		trigger_error(__METHOD__ . "() is deprecated, method always returns 'class'", E_USER_DEPRECATED);
-		return self::TYPE_CLASS;
 	}
 
 
@@ -144,9 +101,7 @@ final class ClassType extends ClassLike
 	}
 
 
-	/**
-	 * @param  string[]  $names
-	 */
+	/** @param list<string>  $names */
 	public function setImplements(array $names): static
 	{
 		$this->validateNames($names);
@@ -155,7 +110,7 @@ final class ClassType extends ClassLike
 	}
 
 
-	/** @return string[] */
+	/** @return list<string> */
 	public function getImplements(): array
 	{
 		return $this->implements;
@@ -172,12 +127,16 @@ final class ClassType extends ClassLike
 
 	public function removeImplement(string $name): static
 	{
-		$this->implements = array_diff($this->implements, [$name]);
+		$this->implements = array_values(array_diff($this->implements, [$name]));
 		return $this;
 	}
 
 
-	public function addMember(Method|Property|Constant|TraitUse $member): static
+	/**
+	 * Adds a member to the class.
+	 * @throws Nette\InvalidStateException if the member already exists and $overwrite is false
+	 */
+	public function addMember(Method|Property|Constant|TraitUse $member, bool $overwrite = false): static
 	{
 		$name = $member->getName();
 		[$type, $n] = match (true) {
@@ -186,7 +145,7 @@ final class ClassType extends ClassLike
 			$member instanceof Property => ['properties', $name],
 			$member instanceof TraitUse => ['traits', $name],
 		};
-		if (isset($this->$type[$n])) {
+		if (!$overwrite && isset($this->$type[$n])) {
 			throw new Nette\InvalidStateException("Cannot add member '$name', because it already exists.");
 		}
 		$this->$type[$n] = $member;
@@ -195,55 +154,20 @@ final class ClassType extends ClassLike
 
 
 	/**
-	 * Inherits property from parent class.
+	 * @deprecated use ClassManipulator::inheritProperty()
 	 */
 	public function inheritProperty(string $name, bool $returnIfExists = false): Property
 	{
-		if (isset($this->properties[$name])) {
-			return $returnIfExists
-				? $this->properties[$name]
-				: throw new Nette\InvalidStateException("Cannot inherit property '$name', because it already exists.");
-
-		} elseif (!$this->extends) {
-			throw new Nette\InvalidStateException("Class '{$this->getName()}' has not setExtends() set.");
-		}
-
-		try {
-			$rp = new \ReflectionProperty($this->extends, $name);
-		} catch (\ReflectionException) {
-			throw new Nette\InvalidStateException("Property '$name' has not been found in ancestor {$this->extends}");
-		}
-
-		return $this->properties[$name] = (new Factory)->fromPropertyReflection($rp);
+		return (new ClassManipulator($this))->inheritProperty($name, $returnIfExists);
 	}
 
 
 	/**
-	 * Inherits method from parent class or interface.
+	 * @deprecated use ClassManipulator::inheritMethod()
 	 */
 	public function inheritMethod(string $name, bool $returnIfExists = false): Method
 	{
-		$lower = strtolower($name);
-		$parents = [...(array) $this->extends, ...$this->implements];
-		if (isset($this->methods[$lower])) {
-			return $returnIfExists
-				? $this->methods[$lower]
-				: throw new Nette\InvalidStateException("Cannot inherit method '$name', because it already exists.");
-
-		} elseif (!$parents) {
-			throw new Nette\InvalidStateException("Class '{$this->getName()}' has neither setExtends() nor setImplements() set.");
-		}
-
-		foreach ($parents as $parent) {
-			try {
-				$rm = new \ReflectionMethod($parent, $name);
-			} catch (\ReflectionException) {
-				continue;
-			}
-			return $this->methods[$lower] = (new Factory)->fromMethodReflection($rm);
-		}
-
-		throw new Nette\InvalidStateException("Method '$name' has not been found in any ancestor: " . implode(', ', $parents));
+		return (new ClassManipulator($this))->inheritMethod($name, $returnIfExists);
 	}
 
 
@@ -260,12 +184,12 @@ final class ClassType extends ClassLike
 	}
 
 
-	public function __clone()
+	public function __clone(): void
 	{
-		$clone = fn($item) => clone $item;
-		$this->consts = array_map($clone, $this->consts);
-		$this->methods = array_map($clone, $this->methods);
-		$this->properties = array_map($clone, $this->properties);
-		$this->traits = array_map($clone, $this->traits);
+		parent::__clone();
+		$this->consts = array_map(fn(Constant $c) => clone $c, $this->consts);
+		$this->methods = array_map(fn(Method $m) => clone $m, $this->methods);
+		$this->properties = array_map(fn(Property $p) => clone $p, $this->properties);
+		$this->traits = array_map(fn(TraitUse $t) => clone $t, $this->traits);
 	}
 }

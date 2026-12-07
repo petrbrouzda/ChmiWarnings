@@ -1,23 +1,24 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester;
+
+use function is_array;
 
 
 /**
- * Data provider helpers.
+ * Loads and filters test data from PHP or INI files.
  * @internal
  */
 class DataProvider
 {
 	/**
-	 * @throws \Exception
+	 * Loads data sets from a PHP or INI file, optionally filtered by a query string.
+	 * @return array<string, mixed>
 	 */
 	public static function load(string $file, string $query = ''): array
 	{
@@ -34,7 +35,7 @@ class DataProvider
 				throw new \Exception("Data provider '$file' did not return array or Traversable.");
 			}
 		} else {
-			$data = @parse_ini_file($file, process_sections: true); // @ is escalated to exception
+			$data = @parse_ini_file($file, true, INI_SCANNER_TYPED); // @ is escalated to exception
 			if ($data === false) {
 				throw new \Exception("Cannot parse data provider file '$file'.");
 			}
@@ -50,6 +51,9 @@ class DataProvider
 	}
 
 
+	/**
+	 * Checks whether a data-set key matches the query filter criteria.
+	 */
 	public static function testQuery(string $input, string $query): bool
 	{
 		$replaces = ['' => '=', '=>' => '>=', '=<' => '<='];
@@ -77,15 +81,16 @@ class DataProvider
 			'>=', '=>' => $l >= $r,
 			'<' => $l < $r,
 			'=<', '<=' => $l <= $r,
-			'=', '==' => $l == $r,
-			'!', '!=', '<>' => $l != $r,
+			'=', '==' => $l == $r, // intentionally ==
+			'!', '!=', '<>' => $l != $r, // intentionally !=
 			default => throw new \InvalidArgumentException("Unknown operator '$operator'"),
 		};
 	}
 
 
 	/**
-	 * @throws \Exception
+	 * Parses a @dataProvider annotation value into its file path, query, and optional flag.
+	 * @return array{string, string, bool}  [file path, query, optional]
 	 */
 	public static function parseAnnotation(string $annotation, string $file): array
 	{

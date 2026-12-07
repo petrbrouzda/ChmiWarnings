@@ -1,21 +1,22 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester\CodeCoverage\Generators;
 
 use DOMDocument;
 use DOMElement;
 use Tester\CodeCoverage\PhpParser;
+use Tester\Helpers;
+use function count, extension_loaded;
 
 
 class CloverXMLGenerator extends AbstractGenerator
 {
+	/** @var array<string, string>  metric name => XML attribute name */
 	private static array $metricAttributesMap = [
 		'packageCount' => 'packages',
 		'fileCount' => 'files',
@@ -82,7 +83,7 @@ class CloverXMLGenerator extends AbstractGenerator
 
 			if (empty($this->data[$file])) {
 				$coverageData = null;
-				$this->totalSum += count(file($file, FILE_SKIP_EMPTY_LINES));
+				$this->totalSum += count(file($file, FILE_SKIP_EMPTY_LINES) ?: []);
 			} else {
 				$coverageData = $this->data[$file];
 			}
@@ -93,7 +94,7 @@ class CloverXMLGenerator extends AbstractGenerator
 			$elFileMetrics = $elFile->appendChild($doc->createElement('metrics'));
 
 			try {
-				$code = $parser->parse(file_get_contents($file));
+				$code = $parser->parse(Helpers::readFile($file));
 			} catch (\ParseError $e) {
 				throw new \ParseError($e->getMessage() . ' in file ' . $file);
 			}
@@ -112,7 +113,7 @@ class CloverXMLGenerator extends AbstractGenerator
 				'coveredConditionalCount' => 0,
 			];
 
-			foreach (array_merge($code->classes, $code->traits) as $name => $info) { // TODO: interfaces?
+			foreach ([...$code->classes, ...$code->traits] as $name => $info) { // TODO: interfaces?
 				$elClass = $elFile->appendChild($doc->createElement('class'));
 				if (($tmp = strrpos($name, '\\')) === false) {
 					$elClass->setAttribute('name', $name);
@@ -122,9 +123,20 @@ class CloverXMLGenerator extends AbstractGenerator
 				}
 
 				$elClassMetrics = $elClass->appendChild($doc->createElement('metrics'));
-				$classMetrics = $this->calculateClassMetrics($info, $coverageData);
+				$classMetrics = $this->calculateMethodMetrics($info->methods, $coverageData);
 				self::setMetricAttributes($elClassMetrics, $classMetrics);
 				self::appendMetrics($fileMetrics, $classMetrics);
+			}
+
+			// functions have no element of their own, they are part of the file metrics
+			self::appendMetrics($fileMetrics, $this->calculateMethodMetrics($code->functions, $coverageData));
+
+			if ($coverageData !== null) { // statements outside classes and functions are known only from the coverage data
+				$statements = array_filter($coverageData, fn(int $count): bool => $count !== self::LineDead);
+				$fileMetrics->statementCount = count($statements);
+				$fileMetrics->coveredStatementCount = count(array_filter($statements, fn(int $count): bool => $count > 0));
+				$fileMetrics->elementCount = $fileMetrics->methodCount + $fileMetrics->statementCount;
+				$fileMetrics->coveredElementCount = $fileMetrics->coveredMethodCount + $fileMetrics->coveredStatementCount;
 			}
 
 			self::setMetricAttributes($elFileMetrics, $fileMetrics);
@@ -148,17 +160,20 @@ class CloverXMLGenerator extends AbstractGenerator
 			self::appendMetrics($projectMetrics, $fileMetrics);
 		}
 
-		// TODO: What about reported (covered) lines outside of class/trait definition?
 		self::setMetricAttributes($elProjectMetrics, $projectMetrics);
 
 		echo $doc->saveXML();
 	}
 
 
-	private function calculateClassMetrics(\stdClass $info, ?array $coverageData = null): \stdClass
+	/**
+	 * @param  array<string, \stdClass>  $methods  name => info about methods or functions
+	 * @param  ?array<int, int>  $coverageData  line number => coverage count
+	 */
+	private function calculateMethodMetrics(array $methods, ?array $coverageData = null): \stdClass
 	{
 		$stats = (object) [
-			'methodCount' => count($info->methods),
+			'methodCount' => count($methods),
 			'coveredMethodCount' => 0,
 			'statementCount' => 0,
 			'coveredStatementCount' => 0,
@@ -168,7 +183,7 @@ class CloverXMLGenerator extends AbstractGenerator
 			'coveredElementCount' => null,
 		];
 
-		foreach ($info->methods as $name => $methodInfo) {
+		foreach ($methods as $methodInfo) {
 			[$lineCount, $coveredLineCount] = $this->analyzeMethod($methodInfo, $coverageData);
 
 			$stats->statementCount += $lineCount;
@@ -186,13 +201,17 @@ class CloverXMLGenerator extends AbstractGenerator
 	}
 
 
+	/**
+	 * @param  ?array<int, int>  $coverageData  line number => coverage count
+	 * @return array{int, int}   [line count, covered line count]
+	 */
 	private static function analyzeMethod(\stdClass $info, ?array $coverageData = null): array
 	{
 		$count = 0;
 		$coveredCount = 0;
 
 		if ($coverageData === null) { // Never loaded file
-			$count = max(1, $info->end - $info->start - 2);
+			$count = (int) max(1, $info->end - $info->start - 2);
 		} else {
 			for ($i = $info->start; $i <= $info->end; $i++) {
 				if (isset($coverageData[$i]) && $coverageData[$i] !== self::LineDead) {
@@ -210,7 +229,7 @@ class CloverXMLGenerator extends AbstractGenerator
 
 	private static function appendMetrics(\stdClass $summary, \stdClass $add): void
 	{
-		foreach ($add as $name => $value) {
+		foreach (get_object_vars($add) as $name => $value) {
 			$summary->{$name} += $value;
 		}
 	}
@@ -218,7 +237,7 @@ class CloverXMLGenerator extends AbstractGenerator
 
 	private static function setMetricAttributes(DOMElement $element, \stdClass $metrics): void
 	{
-		foreach ($metrics as $name => $value) {
+		foreach (get_object_vars($metrics) as $name => $value) {
 			$element->setAttribute(self::$metricAttributesMap[$name], (string) $value);
 		}
 	}

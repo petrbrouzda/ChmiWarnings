@@ -1,13 +1,14 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester;
+
+use function is_array, is_bool, is_float, is_int, is_object, is_resource, is_string, strlen;
+use const DIRECTORY_SEPARATOR;
 
 
 /**
@@ -20,13 +21,20 @@ class Dumper
 	public static int $maxDepth = 10;
 	public static string $dumpDir = 'output';
 	public static int $maxPathSegments = 3;
-	public static $pathSeparator;
+	public static ?string $pathSeparator = null;
 
 
 	/**
-	 * Dumps information about a variable in readable format.
+	 * Converts a variable to a compact single-line string representation.
 	 */
 	public static function toLine(mixed $var): string
+	{
+		return self::varToLine($var);
+	}
+
+
+	/** $plain produces output without line breaks and ANSI codes */
+	private static function varToLine(mixed $var, bool $plain = false): string
 	{
 		if (is_bool($var)) {
 			return $var ? 'true' : 'false';
@@ -47,29 +55,29 @@ class Dumper
 				$var = substr($var, 0, self::$maxLength) . '...';
 			}
 
-			return self::encodeStringLine($var);
+			return $plain ? self::encodeStringPhp($var) : self::encodeStringLine($var);
 
 		} elseif (is_array($var)) {
 			$out = '';
 			$counter = 0;
-			foreach ($var as $k => &$v) {
+			foreach ($var as $k => $v) {
 				$out .= ($out === '' ? '' : ', ');
 				if (strlen($out) > self::$maxLength) {
 					$out .= '...';
 					break;
 				}
 
-				$out .= ($k === $counter ? '' : self::toLine($k) . ' => ')
-					. (is_array($v) && $v ? '[...]' : self::toLine($v));
+				$out .= ($k === $counter ? '' : self::varToLine($k, $plain) . ' => ')
+					. (is_array($v) && $v ? '[...]' : self::varToLine($v, $plain));
 				$counter = is_int($k) ? max($k + 1, $counter) : $counter;
 			}
 
 			return "[$out]";
 
-		} elseif ($var instanceof \Throwable) {
+		} elseif ($var instanceof \Throwable && !$plain) {
 			return 'Exception ' . $var::class . ': ' . ($var->getCode() ? '#' . $var->getCode() . ' ' : '') . $var->getMessage();
 
-		} elseif ($var instanceof Expect) {
+		} elseif ($var instanceof Expect && !$plain) {
 			return $var->dump();
 
 		} elseif (is_object($var)) {
@@ -85,8 +93,26 @@ class Dumper
 
 
 	/**
-	 * Formats object to line.
+	 * Formats function call arguments (from a stack trace frame) into a single, length-limited line.
+	 * @param  mixed[]  $args
 	 */
+	private static function argsToLine(array $args): string
+	{
+		$out = '';
+		foreach ($args as $k => $v) {
+			$out .= $out === '' ? '' : ', ';
+			if (strlen($out) > self::$maxLength * 3) { // toLine() already shortens each value; this only caps extreme argument counts
+				$out .= '...';
+				break;
+			}
+
+			$out .= (is_string($k) ? "$k: " : '') . self::varToLine($v, plain: true);
+		}
+
+		return $out;
+	}
+
+
 	private static function objectToLine(object $object): string
 	{
 		$line = $object::class;
@@ -99,28 +125,30 @@ class Dumper
 
 
 	/**
-	 * Dumps variable in PHP format.
+	 * Converts a variable to a pretty-printed PHP representation.
 	 */
 	public static function toPhp(mixed $var): string
 	{
-		return self::_toPhp($var);
+		return self::varToPhp($var);
 	}
 
 
-	/**
-	 * Returns object's stripped hash.
-	 */
 	private static function hash(object $object): string
 	{
-		return '#' . substr(md5(spl_object_hash($object)), 0, 4);
+		return '#' . substr(md5((string) spl_object_id($object)), 0, 4);
 	}
 
 
-	private static function _toPhp(mixed &$var, array &$list = [], int $level = 0, int &$line = 1): string
+	/** @param mixed[]  $list */
+	private static function varToPhp(mixed &$var, array &$list = [], int $level = 0, int &$line = 1): string
 	{
 		if (is_float($var)) {
-			$var = str_replace(',', '.', "$var");
-			return !str_contains($var, '.') ? $var . '.0' : $var;
+			if (!is_finite($var)) {
+				return var_export($var, return: true);
+			}
+
+			$s = str_replace(',', '.', "$var");
+			return str_contains($s, '.') ? $s : $s . '.0';
 
 		} elseif (is_bool($var)) {
 			return $var ? 'true' : 'false';
@@ -156,7 +184,8 @@ class Dumper
 				$counter = 0;
 				foreach ($var as $k => &$v) {
 					if ($k !== $marker) {
-						$item = ($k === $counter ? '' : self::_toPhp($k, $list, $level + 1, $line) . ' => ') . self::_toPhp($v, $list, $level + 1, $line);
+						$item = ($k === $counter ? '' : self::varToPhp($k, $list, $level + 1, $line) . ' => ')
+							. self::varToPhp($v, $list, $level + 1, $line);
 						$counter = is_int($k) ? max($k + 1, $counter) : $counter;
 						$outShort .= ($outShort === '' ? '' : ', ') . $item;
 						$out .= "\t$item,\n$space";
@@ -177,6 +206,9 @@ class Dumper
 			$rc = new \ReflectionFunction($var);
 			return "/* Closure defined in file {$rc->getFileName()} on line {$rc->getStartLine()} */";
 
+		} elseif ($var instanceof \UnitEnum) {
+			return $var::class . '::' . $var->name;
+
 		} elseif (is_object($var)) {
 			if (($rc = new \ReflectionObject($var))->isAnonymous()) {
 				return "/* Anonymous class defined in file {$rc->getFileName()} on line {$rc->getStartLine()} */";
@@ -185,7 +217,7 @@ class Dumper
 			$arr = (array) $var;
 			$space = str_repeat("\t", $level);
 			$class = $var::class;
-			$used = &$list[spl_object_hash($var)];
+			$used = &$list[spl_object_id($var)];
 
 			if (empty($arr)) {
 				$out = '';
@@ -205,7 +237,11 @@ class Dumper
 						$k = substr($k, strrpos($k, "\x00") + 1);
 					}
 
-					$out .= "$space\t" . self::_toPhp($k, $list, $level + 1, $line) . ' => ' . self::_toPhp($v, $list, $level + 1, $line) . ",\n";
+					$out .= "$space\t"
+						. self::varToPhp($k, $list, $level + 1, $line)
+						. ' => '
+						. self::varToPhp($v, $list, $level + 1, $line)
+						. ",\n";
 					$line++;
 				}
 
@@ -237,14 +273,14 @@ class Dumper
 		];
 		$utf8 = preg_match('##u', $s);
 		$escaped = preg_replace_callback(
-			$utf8 ? '#[\p{C}\\\\]#u' : '#[\x00-\x1F\x7F-\xFF\\\\]#',
+			$utf8 ? '#[\p{C}\\\]#u' : '#[\x00-\x1F\x7F-\xFF\\\]#',
 			fn($m) => $special[$m[0]] ?? (strlen($m[0]) === 1
-				? '\x' . str_pad(strtoupper(dechex(ord($m[0]))), 2, '0', STR_PAD_LEFT) . ''
+				? '\x' . str_pad(strtoupper(dechex(ord($m[0]))), 2, '0', STR_PAD_LEFT)
 				: '\u{' . strtoupper(ltrim(dechex(self::utf8Ord($m[0])), '0')) . '}'),
 			$s,
 		);
 		return $s === str_replace('\\\\', '\\', $escaped)
-			? "'" . preg_replace('#\'|\\\\(?=[\'\\\\]|$)#D', '\\\\$0', $s) . "'"
+			? "'" . preg_replace('#\'|\\\(?=[\'\\\]|$)#D', '\\\$0', $s) . "'"
 			: '"' . addcslashes($escaped, '"$') . '"';
 	}
 
@@ -255,17 +291,17 @@ class Dumper
 			"\r" => "\\r\r",
 			"\n" => "\\n\n",
 			"\t" => "\\t\t",
-			"\e" => '\\e',
+			"\e" => '\e',
 			"'" => "'",
 		];
 		$utf8 = preg_match('##u', $s);
 		$escaped = preg_replace_callback(
 			$utf8 ? '#[\p{C}\']#u' : '#[\x00-\x1F\x7F-\xFF\']#',
-			fn($m) => "\e[22m"
-			. ($special[$m[0]] ?? (strlen($m[0]) === 1
-				? '\x' . str_pad(strtoupper(dechex(ord($m[0]))), 2, '0', STR_PAD_LEFT)
-				: '\u{' . strtoupper(ltrim(dechex(self::utf8Ord($m[0])), '0')) . '}'))
-			. "\e[1m",
+			fn($m) => Ansi::boldOff()
+				. ($special[$m[0]] ?? (strlen($m[0]) === 1
+					? '\x' . str_pad(strtoupper(dechex(ord($m[0]))), 2, '0', STR_PAD_LEFT)
+					: '\u{' . strtoupper(ltrim(dechex(self::utf8Ord($m[0])), '0')) . '}'))
+				. Ansi::boldOn(),
 			$s,
 		);
 		return "'" . $escaped . "'";
@@ -287,12 +323,15 @@ class Dumper
 	}
 
 
+	/**
+	 * Formats an exception with its message, trace, and diff command into a human-readable string.
+	 */
 	public static function dumpException(\Throwable $e): string
 	{
 		$trace = $e->getTrace();
 		array_splice($trace, 0, $e instanceof \ErrorException ? 1 : 0, [['file' => $e->getFile(), 'line' => $e->getLine()]]);
 
-		$testFile = null;
+		$testFile = $e->getFile();
 		foreach (array_reverse($trace) as $item) {
 			if (isset($item['file'])) { // in case of shutdown handler, we want to skip inner-code blocks and debugging calls
 				$testFile = $item['file'];
@@ -307,11 +346,18 @@ class Dumper
 				? dirname($testFile) . '/' . $e->outputName . '.foo'
 				: $testFile;
 
-			if (is_object($expected) || is_array($expected) || (is_string($expected) && strlen($expected) > self::$maxLength)
-				|| is_object($actual) || is_array($actual) || (is_string($actual) && (strlen($actual) > self::$maxLength || preg_match('#[\x00-\x1F]#', $actual)))
+			if (
+				is_object($expected) || is_array($expected) || (is_string($expected) && strlen($expected) > self::$maxLength)
+				|| is_object($actual) || is_array($actual) || (is_string($actual)
+					&& (strlen($actual) > self::$maxLength || preg_match('#[\x00-\x1F]#', $actual)))
 			) {
 				$args = isset($_SERVER['argv'][1])
-					? '.[' . implode(' ', preg_replace(['#^-*([^|]+).*#i', '#[^=a-z0-9. -]+#i'], ['$1', '-'], array_slice($_SERVER['argv'], 1))) . ']'
+					? '.['
+						. implode(
+							' ',
+							preg_replace(['#^-*([^|]+).*#i', '#[^=a-z0-9. -]+#i'], ['$1', '-'], array_slice($_SERVER['argv'], 1)),
+						)
+						. ']'
 					: '';
 				$stored[] = self::saveOutput($testFile, $expected, $args . '.expected');
 				$stored[] = self::saveOutput($testFile, $actual, $args . '.actual');
@@ -331,7 +377,8 @@ class Dumper
 			}
 
 			$message = 'Failed: ' . $e->origMessage;
-			if (((is_string($actual) && is_string($expected)) || (is_array($actual) && is_array($expected)))
+			if (
+				((is_string($actual) && is_string($expected)) || (is_array($actual) && is_array($expected)))
 				&& preg_match('#^(.*)(%\d)(.*)(%\d.*)$#Ds', $message, $m)
 			) {
 				$message = ($delta = strlen($m[1]) - strlen($m[3])) >= 3
@@ -340,43 +387,51 @@ class Dumper
 			}
 
 			$message = strtr($message, [
-				'%1' => self::color('yellow') . self::toLine($actual) . self::color('white'),
-				'%2' => self::color('yellow') . self::toLine($expected) . self::color('white'),
+				'%1' => Ansi::color('yellow') . self::toLine($actual) . Ansi::color('white'),
+				'%2' => Ansi::color('yellow') . self::toLine($expected) . Ansi::color('white'),
 			]);
+
 		} else {
 			$message = ($e instanceof \ErrorException ? Helpers::errorTypeToString($e->getSeverity()) : $e::class)
 				. ': ' . preg_replace('#[\x00-\x09\x0B-\x1F]+#', ' ', $e->getMessage());
 		}
 
-		$s = self::color('white', $message) . "\n\n"
+		$s = Ansi::colorize($message, 'white') . "\n\n"
 			. (isset($stored) ? 'diff ' . Helpers::escapeArg($stored[0]) . ' ' . Helpers::escapeArg($stored[1]) . "\n\n" : '');
 
 		foreach ($trace as $item) {
-			$item += ['file' => null, 'class' => null, 'type' => null, 'function' => null];
+			$item += ['file' => null, 'line' => null, 'class' => null, 'type' => null, 'function' => null];
 			if ($e instanceof AssertException && $item['file'] === __DIR__ . DIRECTORY_SEPARATOR . 'Assert.php') {
 				continue;
 			}
 
-			$line = $item['class'] === Assert::class && method_exists($item['class'], $item['function'])
-				&& strpos($tmp = file($item['file'])[$item['line'] - 1], "::$item[function](") ? $tmp : null;
+			$line = $item['class'] === Assert::class
+				&& isset($item['function'], $item['file'])
+				&& method_exists($item['class'], $item['function'])
+				&& strpos($tmp = (file($item['file']) ?: [])[$item['line'] - 1] ?? '', "::$item[function](")
+				? $tmp
+				: null;
 
 			$s .= 'in '
 				. ($item['file']
 					? (
-						($item['file'] === $testFile ? self::color('white') : '')
+						($item['file'] === $testFile ? Ansi::color('white') : '')
 						. implode(
 							self::$pathSeparator ?? DIRECTORY_SEPARATOR,
 							array_slice(explode(DIRECTORY_SEPARATOR, $item['file']), -self::$maxPathSegments),
 						)
-						. "($item[line])" . self::color('gray') . ' '
+						. "($item[line])" . Ansi::color('gray') . ' '
 					)
 					: '[internal function]'
 				)
 				. ($line
 					? trim($line)
-					: $item['class'] . $item['type'] . $item['function'] . ($item['function'] ? '()' : '')
+					: $item['class']
+						. $item['type']
+						. $item['function']
+						. ($item['function'] ? '(' . self::argsToLine($item['args'] ?? []) . ')' : '')
 				)
-				. self::color() . "\n";
+				. Ansi::reset() . "\n";
 		}
 
 		if ($e->getPrevious()) {
@@ -388,7 +443,7 @@ class Dumper
 
 
 	/**
-	 * Dumps data to folder 'output'.
+	 * Saves assertion dump to the output directory (configured by $dumpDir).
 	 */
 	public static function saveOutput(string $testFile, mixed $content, string $suffix = ''): string
 	{
@@ -403,27 +458,18 @@ class Dumper
 	}
 
 
-	/**
-	 * Applies color to string.
-	 */
+	/** @deprecated use Ansi::color() or Ansi::colorize() */
 	public static function color(string $color = '', ?string $s = null): string
 	{
-		$colors = [
-			'black' => '0;30', 'gray' => '1;30', 'silver' => '0;37', 'white' => '1;37',
-			'navy' => '0;34', 'blue' => '1;34', 'green' => '0;32', 'lime' => '1;32',
-			'teal' => '0;36', 'aqua' => '1;36', 'maroon' => '0;31', 'red' => '1;31',
-			'purple' => '0;35', 'fuchsia' => '1;35', 'olive' => '0;33', 'yellow' => '1;33',
-			null => '0',
-		];
-		$c = explode('/', $color);
-		return "\e["
-			. str_replace(';', "m\e[", $colors[$c[0]] . (empty($c[1]) ? '' : ';4' . substr($colors[$c[1]], -1)))
-			. 'm' . $s . ($s === null ? '' : "\e[0m");
+		return $s === null
+			? Ansi::color($color)
+			: Ansi::colorize($s, $color);
 	}
 
 
+	/** @deprecated use Ansi::stripAnsi() */
 	public static function removeColors(string $s): string
 	{
-		return preg_replace('#\e\[[\d;]+m#', '', $s);
+		return Ansi::stripAnsi($s);
 	}
 }

@@ -1,21 +1,18 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\DI\Extensions;
 
 use Nette;
-use Nette\DI\Config\Helpers;
+use Nette\DI\Config\{Helpers, Replacement};
 use Nette\DI\Definitions;
 use Nette\DI\Definitions\Statement;
-use Nette\Schema\Context;
-use Nette\Schema\Expect;
-use Nette\Schema\Schema;
+use Nette\Schema\{Context, Expect, Schema};
+use function array_key_exists, count, is_array, is_string, sprintf;
 
 
 /**
@@ -23,16 +20,13 @@ use Nette\Schema\Schema;
  */
 class DefinitionSchema implements Schema
 {
-	private Nette\DI\ContainerBuilder $builder;
-
-
-	public function __construct(Nette\DI\ContainerBuilder $builder)
-	{
-		$this->builder = $builder;
+	public function __construct(
+		private readonly Nette\DI\ContainerBuilder $builder,
+	) {
 	}
 
 
-	public function complete($def, Context $context)
+	public function complete(mixed $def, Context $context): mixed
 	{
 		if ($def === [false]) {
 			return (object) $def;
@@ -49,7 +43,7 @@ class DefinitionSchema implements Schema
 		}
 
 		$type = $this->sniffType(end($context->path), $def);
-		$def = $this->getSchema($type)->complete($def, $context);
+		$def = self::getSchema($type)->complete($def, $context);
 		if ($def) {
 			$def->defType = $type;
 		}
@@ -58,7 +52,7 @@ class DefinitionSchema implements Schema
 	}
 
 
-	public function merge($def, $base)
+	public function merge(mixed $def, mixed $base): mixed
 	{
 		if (!empty($def['alteration'])) {
 			unset($def['alteration']);
@@ -71,8 +65,15 @@ class DefinitionSchema implements Schema
 	/**
 	 * Normalizes configuration of service definitions.
 	 */
-	public function normalize($def, Context $context)
+	public function normalize(mixed $def, Context $context): mixed
 	{
+		if ($def instanceof Replacement) {
+			$def = $this->normalize($def->value, $context);
+			$def[Helpers::PREVENT_MERGING] = true;
+			return $def;
+		}
+
+		$def = Replacement::resolve($def);
 		if ($def === null || $def === false) {
 			return (array) $def;
 
@@ -81,8 +82,16 @@ class DefinitionSchema implements Schema
 
 		} elseif ($def instanceof Statement && is_string($def->getEntity()) && interface_exists($def->getEntity())) {
 			$res = ['implement' => $def->getEntity()];
-			if (array_keys($def->arguments) === ['tagged']) {
-				$res += $def->arguments;
+			if (array_key_exists('tagged', $def->arguments)) {
+				if (count($def->arguments) > 1) {
+					throw new Nette\DI\InvalidConfigurationException(sprintf(
+						"Argument 'tagged' cannot be combined with other arguments in %s(...).",
+						$def->getEntity(),
+					));
+				}
+
+				$res['tagged'] = $def->arguments['tagged'];
+
 			} elseif (array_keys($def->arguments) === [0]) {
 				$res['create'] = $def->arguments[0];
 			} elseif ($def->arguments) {
@@ -110,20 +119,24 @@ class DefinitionSchema implements Schema
 	}
 
 
-	public function completeDefault(Context $context)
+	public function completeDefault(Context $context): mixed
 	{
+		return null;
 	}
 
 
-	private function sniffType($key, array $def): string
+	/**
+	 * @param  array<string, mixed>  $def
+	 */
+	private function sniffType(string|int $key, array $def): string
 	{
 		if (is_string($key)) {
-			$name = preg_match('#^@[\w\\\\]+$#D', $key)
+			$name = preg_match('#^@[\w\\\]+$#D', $key)
 				? $this->builder->getByType(substr($key, 1))
 				: $key;
 
 			if ($name && $this->builder->hasDefinition($name)) {
-				return get_class($this->builder->getDefinition($name));
+				return $this->builder->getDefinition($name)::class;
 			}
 		}
 
@@ -150,7 +163,7 @@ class DefinitionSchema implements Schema
 	private static function getSchema(string $type): Schema
 	{
 		static $cache;
-		$cache = $cache ?: [
+		$cache ??= [
 			Definitions\ServiceDefinition::class => self::getServiceSchema(),
 			Definitions\AccessorDefinition::class => self::getAccessorSchema(),
 			Definitions\FactoryDefinition::class => self::getFactorySchema(),
@@ -165,7 +178,7 @@ class DefinitionSchema implements Schema
 	{
 		return Expect::structure([
 			'type' => Expect::type('string'),
-			'create' => Expect::type('callable|Nette\DI\Definitions\Statement'),
+			'create' => Expect::type('callable|Nette\DI\Definitions\Statement|Nette\DI\Definitions\Reference'),
 			'arguments' => Expect::array(),
 			'setup' => Expect::listOf('callable|Nette\DI\Definitions\Statement|array:1'),
 			'inject' => Expect::bool(),
@@ -173,6 +186,7 @@ class DefinitionSchema implements Schema
 			'tags' => Expect::array(),
 			'reset' => Expect::array(),
 			'alteration' => Expect::bool(),
+			'lazy' => Expect::bool(),
 		]);
 	}
 

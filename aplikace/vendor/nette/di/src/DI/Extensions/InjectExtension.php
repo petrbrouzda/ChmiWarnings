@@ -1,11 +1,9 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
-
-declare(strict_types=1);
 
 namespace Nette\DI\Extensions;
 
@@ -13,6 +11,7 @@ use Nette;
 use Nette\DI;
 use Nette\DI\Definitions;
 use Nette\Utils\Reflection;
+use function sprintf;
 
 
 /**
@@ -32,7 +31,7 @@ final class InjectExtension extends DI\CompilerExtension
 	}
 
 
-	public function beforeCompile()
+	public function beforeCompile(): void
 	{
 		foreach ($this->getContainerBuilder()->getDefinitions() as $def) {
 			if ($def->getTag(self::TagInject)) {
@@ -50,9 +49,13 @@ final class InjectExtension extends DI\CompilerExtension
 	private function updateDefinition(Definitions\ServiceDefinition $def): void
 	{
 		$resolvedType = (new DI\Resolver($this->getContainerBuilder()))->resolveEntityType($def->getCreator());
-		$class = is_subclass_of($resolvedType, $def->getType())
+		$class = $resolvedType && $def->getType() && is_subclass_of($resolvedType, $def->getType())
 			? $resolvedType
 			: $def->getType();
+		if (!$class) {
+			return;
+		}
+
 		$setups = $def->getSetup();
 
 		foreach (self::getInjectProperties($class) as $property => $type) {
@@ -89,7 +92,8 @@ final class InjectExtension extends DI\CompilerExtension
 
 
 	/**
-	 * Generates list of inject methods.
+	 * Returns list of inject method names, ordered from parent to child class.
+	 * @return string[]
 	 * @internal
 	 */
 	public static function getInjectMethods(string $class): array
@@ -103,14 +107,15 @@ final class InjectExtension extends DI\CompilerExtension
 
 		$methods = array_keys($classes);
 		uksort($classes, fn(string $a, string $b): int => $classes[$a] === $classes[$b]
-				? array_search($a, $methods, strict: true) <=> array_search($b, $methods, strict: true)
-				: (is_a($classes[$a], $classes[$b], allow_string: true) ? 1 : -1));
+			? array_search($a, $methods, strict: true) <=> array_search($b, $methods, strict: true)
+			: (is_a($classes[$a], $classes[$b], allow_string: true) ? 1 : -1));
 		return array_keys($classes);
 	}
 
 
 	/**
-	 * Generates list of properties with annotation @inject.
+	 * Returns list of injectable properties with their types.
+	 * @return array<string, class-string>
 	 * @internal
 	 */
 	public static function getInjectProperties(string $class): array
@@ -120,7 +125,10 @@ final class InjectExtension extends DI\CompilerExtension
 			$hasAttr = $rp->getAttributes(DI\Attributes\Inject::class);
 			if ($hasAttr || DI\Helpers::parseAnnotation($rp, 'inject') !== null) {
 				if (!$rp->isPublic() || $rp->isStatic() || $rp->isReadOnly()) {
-					throw new Nette\InvalidStateException(sprintf('Property %s for injection must not be static, readonly and must be public.', Reflection::toString($rp)));
+					throw new Nette\InvalidStateException(sprintf(
+						'Property %s for injection must not be static, readonly and must be public.',
+						Reflection::toString($rp),
+					));
 				}
 
 				$type = Nette\Utils\Type::fromReflection($rp);
@@ -139,7 +147,7 @@ final class InjectExtension extends DI\CompilerExtension
 
 
 	/**
-	 * Calls all methods starting with "inject" using autowiring.
+	 * Calls inject methods and fills inject properties on the given service.
 	 */
 	public static function callInjects(DI\Container $container, object $service): void
 	{

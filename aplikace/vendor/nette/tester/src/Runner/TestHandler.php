@@ -1,33 +1,35 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester\Runner;
 
 use Tester;
-use Tester\Dumper;
-use Tester\Helpers;
-use Tester\TestCase;
+use Tester\{Dumper, Helpers, TestCase};
+use function count, is_array, is_string;
 
 
 /**
- * Default test behavior.
+ * Processes test annotations to initiate test variants and assess their results.
  */
 class TestHandler
 {
 	private const HttpOk = 200;
-	private Runner $runner;
 	private ?string $tempDir = null;
 
+	/**
+	 * file => [[mtime, size], [annotations, title]]
+	 * @var array<string, array{array{int|false, int|false}, array{array<string|string[]>, ?string}}>
+	 */
+	private array $annotationsCache = [];
 
-	public function __construct(Runner $runner)
-	{
-		$this->runner = $runner;
+
+	public function __construct(
+		private Runner $runner,
+	) {
 	}
 
 
@@ -57,7 +59,7 @@ class TestHandler
 						$prepared[] = $test;
 					} else {
 						foreach (is_array($res) ? $res : [$res] as $testVariety) {
-							\assert($testVariety instanceof Test);
+							assert($testVariety instanceof Test);
 							if ($testVariety->hasResult()) {
 								$this->runner->prepareTest($testVariety);
 								$this->runner->finishTest($testVariety);
@@ -76,14 +78,45 @@ class TestHandler
 			$this->runner->prepareTest($test);
 			$job = new Job($test, $php, $this->runner->getEnvironmentVariables());
 			$job->setTempDirectory($this->tempDir);
+			$job->setTimeout($this->resolveTimeout($annotations));
 			$this->runner->addJob($job);
 		}
+	}
+
+
+	private function createTimeoutResult(Job $job, Test $test, string $activity = ''): Test
+	{
+		return $test->withResult(
+			Test::Failed,
+			rtrim("Timed out after {$job->getTimeout()} s $activity"),
+			$job->getDuration(),
+		);
+	}
+
+
+	/**
+	 * Returns the test time limit given by the @timeout annotation or the runner default.
+	 * @param  array<string|string[]>  $annotations
+	 */
+	private function resolveTimeout(array $annotations): ?float
+	{
+		if (isset($annotations['timeout'])) {
+			$values = (array) $annotations['timeout'];
+			return (float) reset($values);
+		}
+
+		return $this->runner->timeout;
 	}
 
 
 	public function assess(Job $job): void
 	{
 		$test = $job->getTest();
+		if ($job->isTimedOut()) {
+			$this->runner->finishTest($this->createTimeoutResult($job, $test));
+			return;
+		}
+
 		$annotations = $this->getAnnotations($test->getFile())[0] += [
 			'exitcode' => Job::CodeOk,
 			'httpcode' => self::HttpOk,
@@ -95,7 +128,6 @@ class TestHandler
 			}
 
 			foreach ((array) $annotations[$m[1]] as $arg) {
-				/** @var Test|null $res */
 				if ($res = $this->$method($job, $arg)) {
 					$this->runner->finishTest($res);
 					return;
@@ -115,8 +147,10 @@ class TestHandler
 
 	private function initiatePhpVersion(Test $test, string $version, PhpInterpreter $interpreter): ?Test
 	{
-		if (preg_match('#^(<=|<|==|=|!=|<>|>=|>)?\s*(.+)#', $version, $matches)
-			&& version_compare($matches[2], $interpreter->getVersion(), $matches[1] ?: '>=')) {
+		if (
+			preg_match('#^(<=|<|==|=|!=|<>|>=|>)?\s*(.+)#', $version, $matches)
+			&& !version_compare($interpreter->getVersion(), $matches[2], $matches[1] ?: '>=')
+		) {
 			return $test->withResult(Test::Skipped, "Requires PHP $version.");
 		}
 
@@ -138,18 +172,19 @@ class TestHandler
 
 	private function initiatePhpIni(Test $test, string $pair, PhpInterpreter &$interpreter): void
 	{
-		[$name, $value] = explode('=', $pair, 2) + [1 => null];
-		$interpreter = $interpreter->withPhpIniOption($name, $value);
+		$parts = explode('=', $pair, 2);
+		$interpreter = $interpreter->withPhpIniOption($parts[0], $parts[1] ?? null);
 	}
 
 
+	/** @return list<Test>|Test */
 	private function initiateDataProvider(Test $test, string $provider): array|Test
 	{
 		try {
 			[$dataFile, $query, $optional] = Tester\DataProvider::parseAnnotation($provider, $test->getFile());
 			$data = Tester\DataProvider::load($dataFile, $query);
 			if (count($data) < 1) {
-				throw new \Exception("No records in data provider file '{$test->getFile()}'" . ($query ? " for query '$query'" : '') . '.');
+				throw new \Exception("No records in data provider file '$dataFile'" . ($query ? " for query '$query'" : '') . '.');
 			}
 		} catch (\Throwable $e) {
 			return $test->withResult(empty($optional) ? Test::Failed : Test::Skipped, $e->getMessage());
@@ -162,8 +197,13 @@ class TestHandler
 	}
 
 
-	private function initiateMultiple(Test $test, string $count): array
+	/** @return list<Test>|Test */
+	private function initiateMultiple(Test $test, string $count): array|Test
 	{
+		if (!preg_match('#^[1-9]\d*$#D', $count)) {
+			return $test->withResult(Test::Failed, "Annotation @multiple expects a positive integer, '$count' given.");
+		}
+
 		return array_map(
 			fn(int $i): Test => $test->withArguments(['multiple' => $i]),
 			range(0, (int) $count - 1),
@@ -171,64 +211,126 @@ class TestHandler
 	}
 
 
-	private function initiateTestCase(Test $test, $foo, PhpInterpreter $interpreter)
+	/** @return list<Test> */
+	private function initiateTestCase(Test $test, string $value, PhpInterpreter $interpreter): array
 	{
-		$methods = null;
+		if (($methods = $this->loadTestCaseMethods($test)) !== null) {
+			return $this->createTestCaseVariants($test, $methods);
+		}
 
-		if ($this->tempDir) {
-			$cacheFile = $this->tempDir . DIRECTORY_SEPARATOR . 'TestHandler.testCase.' . substr(md5($test->getSignature()), 0, 5) . '.list';
-			if (is_file($cacheFile)) {
-				$cache = unserialize(file_get_contents($cacheFile));
+		// discovers methods in a job running in parallel with other tests
+		$timeout = $this->resolveTimeout($this->getAnnotations($test->getFile())[0]);
+		$job = new Job($test->withArguments(['method' => TestCase::ListMethods]), $interpreter, $this->runner->getEnvironmentVariables());
+		$job->setTempDirectory($this->tempDir);
+		$job->setTimeout($timeout);
+		$this->runner->addJob(
+			$job,
+			fn(Job $job) => $this->finishTestCaseDiscovery($job, $test, $interpreter, $timeout),
+		);
+		return [];
+	}
 
-				$valid = true;
-				foreach ($cache['files'] as $path => $mTime) {
-					if (!is_file($path) || filemtime($path) !== $mTime) {
-						$valid = false;
-						break;
-					}
-				}
 
-				if ($valid) {
-					$methods = $cache['methods'];
-				}
+	/**
+	 * Processes the result of the methods-listing job: either finishes the test with an error,
+	 * or schedules a job for each discovered method.
+	 */
+	private function finishTestCaseDiscovery(Job $job, Test $test, PhpInterpreter $interpreter, ?float $timeout): void
+	{
+		$methods = $this->processTestCaseDiscovery($job, $test);
+		if ($methods instanceof Test) {
+			$this->runner->prepareTest($methods);
+			$this->runner->finishTest($methods);
+			return;
+		}
+
+		foreach ($this->createTestCaseVariants($test, $methods) as $variant) {
+			$this->runner->prepareTest($variant);
+			$variantJob = new Job($variant, $interpreter, $this->runner->getEnvironmentVariables());
+			$variantJob->setTempDirectory($this->tempDir);
+			$variantJob->setTimeout($timeout);
+			$this->runner->addJob($variantJob);
+		}
+	}
+
+
+	/** @return Test|list<string>  finished test on error, or list of method names */
+	private function processTestCaseDiscovery(Job $job, Test $test): Test|array
+	{
+		if ($job->isTimedOut()) {
+			return $this->createTimeoutResult($job, $test, 'while listing TestCase methods');
+
+		} elseif (in_array($job->getExitCode(), [Job::CodeError, Job::CodeFail, Job::CodeSkip], true)) {
+			return $test->withResult($job->getExitCode() === Job::CodeSkip ? Test::Skipped : Test::Failed, $job->getTest()->getOutput());
+		}
+
+		$stdout = $job->getTest()->stdout;
+
+		if (!preg_match('#^TestCase:([^\n]+)$#m', $stdout, $m)) {
+			return $test->withResult(
+				Test::Failed,
+				"Cannot list TestCase methods in file '{$test->getFile()}'. Do you call TestCase::run() in it?",
+			);
+		}
+
+		$testCaseClass = $m[1];
+
+		preg_match_all('#^Method:([^\n]+)$#m', $stdout, $m);
+		if (count($m[1]) < 1) {
+			return $test->withResult(Test::Skipped, "Class $testCaseClass in file '{$test->getFile()}' does not contain test methods.");
+		}
+
+		$methods = $m[1];
+
+		if ($cacheFile = $this->getTestCaseCacheFile($test)) {
+			preg_match_all('#^Dependency:([^\n]+)$#m', $stdout, $m);
+			file_put_contents($cacheFile, serialize([
+				'methods' => $methods,
+				'files' => array_combine($m[1], array_map('filemtime', $m[1])),
+			]));
+		}
+
+		return $methods;
+	}
+
+
+	/** @return ?list<string>  method names from a valid cache, or null */
+	private function loadTestCaseMethods(Test $test): ?array
+	{
+		$cacheFile = $this->getTestCaseCacheFile($test);
+		if (!$cacheFile || !is_file($cacheFile)) {
+			return null;
+		}
+
+		$cache = unserialize(Helpers::readFile($cacheFile));
+		foreach ($cache['files'] as $path => $mTime) {
+			if (!is_file($path) || filemtime($path) !== $mTime) {
+				return null;
 			}
 		}
 
-		if ($methods === null) {
-			$job = new Job($test->withArguments(['method' => TestCase::ListMethods]), $interpreter, $this->runner->getEnvironmentVariables());
-			$job->setTempDirectory($this->tempDir);
-			$job->run();
+		return $cache['methods'];
+	}
 
-			if (in_array($job->getExitCode(), [Job::CodeError, Job::CodeFail, Job::CodeSkip], true)) {
-				return $test->withResult($job->getExitCode() === Job::CodeSkip ? Test::Skipped : Test::Failed, $job->getTest()->getOutput());
-			}
 
-			$stdout = $job->getTest()->stdout;
+	private function getTestCaseCacheFile(Test $test): ?string
+	{
+		return $this->tempDir
+			? $this->tempDir . DIRECTORY_SEPARATOR . 'TestHandler.testCase.' . md5($test->getSignature()) . '.list'
+			: null;
+	}
 
-			if (!preg_match('#^TestCase:([^\n]+)$#m', $stdout, $m)) {
-				return $test->withResult(Test::Failed, "Cannot list TestCase methods in file '{$test->getFile()}'. Do you call TestCase::run() in it?");
-			}
 
-			$testCaseClass = $m[1];
-
-			preg_match_all('#^Method:([^\n]+)$#m', $stdout, $m);
-			if (count($m[1]) < 1) {
-				return $test->withResult(Test::Skipped, "Class $testCaseClass in file '{$test->getFile()}' does not contain test methods.");
-			}
-
-			$methods = $m[1];
-
-			if ($this->tempDir) {
-				preg_match_all('#^Dependency:([^\n]+)$#m', $stdout, $m);
-				file_put_contents($cacheFile, serialize([
-					'methods' => $methods,
-					'files' => array_combine($m[1], array_map('filemtime', $m[1])),
-				]));
-			}
-		}
-
+	/**
+	 * @param  list<string>  $methods
+	 * @return list<Test>
+	 */
+	private function createTestCaseVariants(Test $test, array $methods): array
+	{
 		return array_map(
-			fn(string $method): Test => $test->withArguments(['method' => $method]),
+			fn(string $method): Test => $test
+				->withTitle(trim("$test->title $method"))
+				->withArguments(['method' => $method]),
 			$methods,
 		);
 	}
@@ -241,13 +343,13 @@ class TestHandler
 			$message = preg_match('#.*Skipped:\n(.*?)$#Ds', $output = $job->getTest()->stdout, $m)
 				? $m[1]
 				: $output;
-			return $job->getTest()->withResult(Test::Skipped, trim($message));
+			return $job->getTest()->withResult(Test::Skipped, trim($message), $job->getDuration());
 
 		} elseif ($job->getExitCode() !== $code) {
 			$message = $job->getExitCode() !== Job::CodeFail
 				? "Exited with error code {$job->getExitCode()} (expected $code)"
 				: '';
-			return $job->getTest()->withResult(Test::Failed, trim($message . "\n" . $job->getTest()->getOutput()));
+			return $job->getTest()->withResult(Test::Failed, trim($message . "\n" . $job->getTest()->getOutput()), $job->getDuration());
 		}
 
 		return null;
@@ -264,7 +366,7 @@ class TestHandler
 		$actual = (int) ($headers['Status'] ?? self::HttpOk);
 		$code = (int) $code;
 		return $code && $code !== $actual
-			? $job->getTest()->withResult(Test::Failed, "Exited with HTTP code $actual (expected $code)")
+			? $job->getTest()->withResult(Test::Failed, "Exited with HTTP code $actual (expected $code)", $job->getDuration())
 			: null;
 	}
 
@@ -273,10 +375,10 @@ class TestHandler
 	{
 		$file = dirname($job->getTest()->getFile()) . DIRECTORY_SEPARATOR . $file;
 		if (!is_file($file)) {
-			return $job->getTest()->withResult(Test::Failed, "Missing matching file '$file'.");
+			return $job->getTest()->withResult(Test::Failed, "Missing matching file '$file'.", $job->getDuration());
 		}
 
-		return $this->assessOutputMatch($job, file_get_contents($file));
+		return $this->assessOutputMatch($job, Helpers::readFile($file));
 	}
 
 
@@ -287,19 +389,26 @@ class TestHandler
 			[$content, $actual] = Tester\Assert::expandMatchingPatterns($content, $actual);
 			Dumper::saveOutput($job->getTest()->getFile(), $actual, '.actual');
 			Dumper::saveOutput($job->getTest()->getFile(), $content, '.expected');
-			return $job->getTest()->withResult(Test::Failed, 'Failed: output should match ' . Dumper::toLine($content));
+			return $job->getTest()
+				->withResult(Test::Failed, 'Failed: output should match ' . Dumper::toLine($content), $job->getDuration());
 		}
 
 		return null;
 	}
 
 
+	/** @return array{array<string|string[]>, ?string}  [annotations, test title] */
 	private function getAnnotations(string $file): array
 	{
-		$annotations = Helpers::parseDocComment(file_get_contents($file));
-		$testTitle = isset($annotations[0])
-			? preg_replace('#^TEST:\s*#i', '', $annotations[0])
-			: null;
-		return [$annotations, $testTitle];
+		$stamp = [@filemtime($file), @filesize($file)]; // @ - file may not exist
+		if (!isset($this->annotationsCache[$file]) || $this->annotationsCache[$file][0] !== $stamp) {
+			$annotations = Helpers::parseDocComment(Helpers::readFile($file));
+			$testTitle = is_string($annotations[0] ?? null)
+				? preg_replace('#^TEST:\s*#i', '', $annotations[0])
+				: null;
+			$this->annotationsCache[$file] = [$stamp, [$annotations, $testTitle]];
+		}
+
+		return $this->annotationsCache[$file][1];
 	}
 }

@@ -1,11 +1,9 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
-
-declare(strict_types=1);
 
 namespace Nette\PhpGenerator;
 
@@ -13,7 +11,7 @@ use Nette\Utils\Type;
 
 
 /**
- * Function/Method parameter description.
+ * Definition of a function/method parameter.
  */
 class Parameter
 {
@@ -66,7 +64,7 @@ class Parameter
 
 	public function isNullable(): bool
 	{
-		return $this->nullable;
+		return $this->nullable || ($this->hasDefaultValue && $this->defaultValue === null);
 	}
 
 

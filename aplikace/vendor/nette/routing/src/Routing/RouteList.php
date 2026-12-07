@@ -1,42 +1,56 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Routing;
 
 use Nette;
+use function count, is_scalar;
 
 
 /**
- * The router broker.
+ * Router collection that tries each router in sequence and caches URL construction lookups.
  */
 class RouteList implements Router
 {
-	protected ?self $parent;
+	protected ?self $parent = null;
 
-	/** @var array<array{Router, int}> */
+	/** @var list<array{Router, int}> */
 	private array $list = [];
 
-	/** @var Router[][]|null */
+	/** @var array<string, list<Router>>|null */
 	private ?array $ranks = null;
 	private ?string $cacheKey;
 	private ?string $domain = null;
 	private ?string $path = null;
-	private ?\SplObjectStorage $refUrlCache;
+
+	/**
+	 * Created lazily so that an unused list stays serializable.
+	 * @var \WeakMap<Nette\Http\UrlScript, Nette\Http\UrlScript>|null
+	 */
+	private ?\WeakMap $refUrlCache = null;
 
 
 	public function __construct()
 	{
+		// intentionally empty; must exist because subclasses in nette/application call parent::__construct()
+	}
+
+
+	/** @return array<string, mixed> */
+	public function __serialize(): array
+	{
+		$data = (array) $this;
+		unset($data["\0" . self::class . "\0refUrlCache"]); // WeakMap cannot be serialized
+		return $data;
 	}
 
 
 	/**
-	 * Maps HTTP request to an array.
+	 * @return ?array<string, mixed>
 	 * @final
 	 */
 	public function match(Nette\Http\IRequest $httpRequest): ?array
@@ -67,7 +81,7 @@ class RouteList implements Router
 		if ($this->path) {
 			$url = $httpRequest->getUrl();
 			$relativePath = $url->getRelativePath();
-			if (strncmp($relativePath, $this->path, strlen($this->path)) === 0) {
+			if (str_starts_with($relativePath, $this->path)) {
 				$url = $url->withPath($url->getPath(), $url->getBasePath() . $this->path);
 			} elseif ($relativePath . '/' === $this->path) {
 				$url = $url->withPath($url->getPath() . '/');
@@ -82,41 +96,37 @@ class RouteList implements Router
 	}
 
 
+	/**
+	 * @param array<string, mixed>  $params
+	 * @return ?array<string, mixed>
+	 */
 	protected function completeParameters(array $params): ?array
 	{
 		return $params;
 	}
 
 
-	/**
-	 * Constructs absolute URL from array.
-	 */
+	/** @param array<string, mixed>  $params */
 	public function constructUrl(array $params, Nette\Http\UrlScript $refUrl): ?string
 	{
 		if ($this->domain) {
-			if (!isset($this->refUrlCache[$refUrl])) {
-				$this->refUrlCache[$refUrl] = $refUrl->withHost(
-					$this->expandDomain($refUrl->getHost()),
-				);
-			}
-
-			$refUrl = $this->refUrlCache[$refUrl];
+			$this->refUrlCache ??= new \WeakMap;
+			$refUrl = $this->refUrlCache[$refUrl] ??= $refUrl->withHost($this->expandDomain($refUrl->getHost()));
 		}
 
 		if ($this->path) {
-			if (!isset($this->refUrlCache[$refUrl])) {
-				$this->refUrlCache[$refUrl] = $refUrl->withPath($refUrl->getBasePath() . $this->path);
-			}
-
-			$refUrl = $this->refUrlCache[$refUrl];
+			$this->refUrlCache ??= new \WeakMap;
+			$refUrl = $this->refUrlCache[$refUrl] ??= $refUrl->withPath($refUrl->getBasePath() . $this->path);
 		}
 
 		if ($this->ranks === null) {
 			$this->warmupCache();
 		}
 
-		$key = $params[$this->cacheKey] ?? null;
-		if (!is_scalar($key) || !isset($this->ranks[$key])) {
+		assert($this->ranks !== null);
+		$key = $params[$this->cacheKey ?? ''] ?? null;
+		$key = is_scalar($key) ? (string) $key : '*';
+		if (!isset($this->ranks[$key])) {
 			$key = '*';
 		}
 
@@ -131,6 +141,10 @@ class RouteList implements Router
 	}
 
 
+	/**
+	 * Builds an internal lookup index of routers grouped by their most discriminating constant parameter.
+	 * Call this before URL generation to improve performance; called automatically on first use.
+	 */
 	public function warmupCache(): void
 	{
 		// find best key
@@ -147,8 +161,8 @@ class RouteList implements Router
 				? $router->getConstantParameters()
 				: [];
 
-			foreach (array_filter($params, 'is_scalar') as $name => $value) {
-				$candidates[$name][$value] = true;
+			foreach (array_filter($params, is_scalar(...)) as $name => $value) {
+				$candidates[$name][(string) $value] = true;
 			}
 
 			$routers[] = [$router, $params];
@@ -166,12 +180,13 @@ class RouteList implements Router
 		$ranks = ['*' => []];
 
 		foreach ($routers as [$router, $params]) {
-			$value = $params[$this->cacheKey] ?? null;
+			$value = $params[$this->cacheKey ?? ''] ?? null;
 			$values = $value === null
 				? array_keys($ranks)
-				: [is_scalar($value) ? $value : '*'];
+				: [is_scalar($value) ? (string) $value : '*'];
 
 			foreach ($values as $value) {
+				$value = (string) $value;
 				if (!isset($ranks[$value])) {
 					$ranks[$value] = $ranks['*'];
 				}
@@ -221,8 +236,9 @@ class RouteList implements Router
 
 
 	/**
-	 * @param  string  $mask  e.g. '<presenter>/<action>/<id \d{1,3}>'
-	 * @param  array  $metadata  default values or metadata
+	 * Creates a Route from the mask and adds it to the list.
+	 * @param string  $mask e.g. '<presenter>/<action>/<id \d{1,3}>'
+	 * @param array<string, mixed>  $metadata default values or metadata
 	 * @return static
 	 */
 	public function addRoute(string $mask, array $metadata = [], int $oneWay = 0)
@@ -233,30 +249,34 @@ class RouteList implements Router
 
 
 	/**
-	 * Returns an iterator over all routers.
+	 * Creates a child RouteList scoped to the given domain and adds it to this list.
 	 */
 	public function withDomain(string $domain): static
 	{
 		$router = new static;
 		$router->domain = $domain;
-		$router->refUrlCache = new \SplObjectStorage;
 		$router->parent = $this;
 		$this->add($router);
 		return $router;
 	}
 
 
+	/**
+	 * Creates a child RouteList scoped to the given path prefix and adds it to this list.
+	 */
 	public function withPath(string $path): static
 	{
 		$router = new static;
 		$router->path = rtrim($path, '/') . '/';
-		$router->refUrlCache = new \SplObjectStorage;
 		$router->parent = $this;
 		$this->add($router);
 		return $router;
 	}
 
 
+	/**
+	 * Returns the parent RouteList, used to end a withDomain()/withPath() chain.
+	 */
 	public function end(): ?self
 	{
 		return $this->parent;
@@ -264,7 +284,8 @@ class RouteList implements Router
 
 
 	/**
-	 * @return Router[]
+	 * Returns all routers in this list.
+	 * @return list<Router>
 	 */
 	public function getRouters(): array
 	{
@@ -273,7 +294,8 @@ class RouteList implements Router
 
 
 	/**
-	 * @return int[]
+	 * Returns the flags (e.g. ONE_WAY) for each router in this list.
+	 * @return list<int>
 	 */
 	public function getFlags(): array
 	{
@@ -295,7 +317,8 @@ class RouteList implements Router
 
 	private function expandDomain(string $host): string
 	{
-		$parts = ip2long($host) ? [$host] : array_reverse(explode('.', $host));
+		assert($this->domain !== null);
+		$parts = Route::hostParts($host);
 		return strtr($this->domain, [
 			'%tld%' => $parts[0],
 			'%domain%' => isset($parts[1]) ? "$parts[1].$parts[0]" : $parts[0],

@@ -1,16 +1,17 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\DI\Extensions;
 
 use Nette;
+use Nette\DI\Definitions\ServiceDefinition;
 use Tracy;
+use function is_array;
+use const PHP_VERSION_ID;
 
 
 /**
@@ -18,16 +19,21 @@ use Tracy;
  */
 final class DIExtension extends Nette\DI\CompilerExtension
 {
+	/** @var array<string, true> */
 	public array $exportedTags = [];
+
+	/** @var array<string, true> */
 	public array $exportedTypes = [];
-	private bool $debugMode;
+
+	/** @var object{debugger: ?bool, excluded: list<class-string>, parentClass: ?string, export: object{parameters: bool, tags: list<string>|bool|null, types: list<string>|bool|null}, lazy: bool} */
+	protected $config = [];
 	private float $time;
 
 
-	public function __construct(bool $debugMode = false)
-	{
-		$this->debugMode = $debugMode;
-		$this->time = microtime(true);
+	public function __construct(
+		private bool $debugMode = false,
+	) {
+		$this->time = microtime(as_float: true);
 
 		$this->config = new class {
 			public ?bool $debugger = null;
@@ -36,6 +42,7 @@ final class DIExtension extends Nette\DI\CompilerExtension
 			public array $excluded = [];
 			public ?string $parentClass = null;
 			public object $export;
+			public bool $lazy = false;
 		};
 		$this->config->export = new class {
 			public bool $parameters = true;
@@ -56,6 +63,19 @@ final class DIExtension extends Nette\DI\CompilerExtension
 	}
 
 
+	public function beforeCompile(): void
+	{
+		if ($this->config->lazy && PHP_VERSION_ID >= 80400) {
+			$builder = $this->getContainerBuilder();
+			foreach ($builder->getDefinitions() as $def) {
+				if ($def instanceof ServiceDefinition) {
+					$def->lazy ??= true;
+				}
+			}
+		}
+	}
+
+
 	public function afterCompile(Nette\PhpGenerator\ClassType $class): void
 	{
 		if ($this->config->parentClass) {
@@ -67,8 +87,8 @@ final class DIExtension extends Nette\DI\CompilerExtension
 		$this->restrictTypes($class);
 
 		if (
-			$this->debugMode &&
-			($this->config->debugger ?? $this->getContainerBuilder()->getByType(Tracy\Bar::class))
+			$this->debugMode
+			&& ($this->config->debugger ?? $this->getContainerBuilder()->getByType(Tracy\Bar::class))
 		) {
 			$this->enableTracyIntegration();
 		}

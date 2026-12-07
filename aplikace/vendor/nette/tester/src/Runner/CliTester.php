@@ -1,32 +1,30 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester\Runner;
 
-use Tester\CodeCoverage;
-use Tester\Dumper;
-use Tester\Environment;
-use Tester\Helpers;
+use Tester\{Ansi, CodeCoverage, Dumper, Environment, Helpers};
+use function count, function_exists, in_array, ini_get;
+use const PHP_SAPI;
 
 
 /**
- * CLI Tester.
+ * Parses CLI options, configures the runner, and executes the test suite.
  */
 class CliTester
 {
+	/** @var array<string, mixed>  parsed command-line options */
 	private array $options;
 	private PhpInterpreter $interpreter;
 	private bool $debugMode = true;
 	private ?string $stdoutFormat = null;
 
 
-	public function run(): ?int
+	public function run(): int
 	{
 		Environment::setupColors();
 		$this->setupErrors();
@@ -43,7 +41,7 @@ class CliTester
 
 		if ($cmd->isEmpty() || $this->options['--help']) {
 			$cmd->help();
-			return null;
+			return 0;
 		}
 
 		$this->createPhpInterpreter();
@@ -53,7 +51,7 @@ class CliTester
 			$job->setTempDirectory($this->options['--temp']);
 			$job->run();
 			echo $job->getTest()->stdout;
-			return null;
+			return 0;
 		}
 
 		$runner = $this->createRunner();
@@ -72,18 +70,29 @@ class CliTester
 
 		ob_end_flush();
 
+		if (
+			$this->interpreter->isXdebugActive()
+			&& in_array($this->stdoutFormat, [null, 'console', 'console-lines'], true)
+			&& ($runner->getEnvironmentVariables()[Environment::VariableCoverageEngine] ?? null) !== CodeCoverage\Collector::EngineXdebug
+		) {
+			echo Ansi::colorize('Warning: Xdebug is active and makes the run many times slower.', 'red') . "\n";
+		}
+
+		echo Ansi::hideCursor();
+		register_shutdown_function(fn() => print Ansi::showCursor());
+
 		if ($this->options['--watch']) {
 			$this->watch($runner);
-			return null;
+			return 0;
 		}
 
 		$result = $runner->run();
 
 		if (isset($coverageFile) && preg_match('#\.(?:html?|xml)$#D', $coverageFile)) {
-			$this->finishCodeCoverage($coverageFile);
+			$result = $this->finishCodeCoverage($coverageFile) && $result;
 		}
 
-		return $result ? 0 : 1;
+		return $result && $runner->getTestCount() ? 0 : 1;
 	}
 
 
@@ -91,13 +100,16 @@ class CliTester
 	{
 		$outputFiles = [];
 
-		echo <<<'XX'
-			 _____ ___  ___ _____ ___  ___
-			|_   _/ __)( __/_   _/ __)| _ )
-			  |_| \___ /___) |_| \___ |_|_\  v2.5.2
+		printf(
+			<<<'XX'
+				 _____ ___  ___ _____ ___  ___
+				|_   _/ __)( __/_   _/ __)| _ )
+				  |_| \___ /___) |_| \___ |_|_\  v%s
 
 
-			XX;
+				XX,
+			Environment::Version,
+		);
 
 		$cmd = new CommandLine(
 			<<<'XX'
@@ -106,15 +118,17 @@ class CliTester
 
 				Options:
 				    -p <path>                    Specify PHP interpreter to run (default: php).
-				    -c <path>                    Look for php.ini file (or look in directory) <path>.
-				    -C                           Use system-wide php.ini.
+				    -c <path>                    Use custom php.ini, ignore system configuration.
+				    -C                           With -c, include system configuration as well.
 				    -d <key=value>...            Define INI entry 'key' with value 'value'.
 				    -s                           Show information about skipped tests.
 				    --stop-on-fail               Stop execution upon the first failure.
+				    --timeout <seconds>          Time limit for each test in seconds, can be overridden by @timeout.
 				    -j <num>                     Run <num> jobs in parallel (default: 8).
-				    -o <console|console-lines|tap|junit|log|none>  (e.g. -o junit:output.xml)
+				    -o <console|console-lines|github|tap|junit|log|none>  (e.g. -o junit:output.xml)
 				                                 Specify one or more output formats with optional file name.
 				    -w | --watch <path>          Watch directory.
+				    --slowest [<count>]          Print the 10 (or <count>) slowest tests after the run.
 				    -i | --info                  Show tests environment info and exit.
 				    --setup <path>               Script for runner setup.
 				    --temp <path>                Path to temporary directory. Default by sys_get_temp_dir().
@@ -129,6 +143,12 @@ class CliTester
 				'--watch' => [CommandLine::Repeatable => true, CommandLine::RealPath => true],
 				'--setup' => [CommandLine::RealPath => true],
 				'--temp' => [],
+				'--slowest' => [CommandLine::Normalizer => function ($arg) {
+					if ($arg !== true && !ctype_digit((string) $arg)) {
+						throw new \Exception('Value of option --slowest must be a number.');
+					}
+					return $arg;
+				}],
 				'paths' => [CommandLine::Repeatable => true, CommandLine::Value => getcwd()],
 				'--debug' => [],
 				'--cider' => [],
@@ -136,36 +156,41 @@ class CliTester
 				'-o' => [CommandLine::Repeatable => true, CommandLine::Normalizer => function ($arg) use (&$outputFiles) {
 					[$format, $file] = explode(':', $arg, 2) + [1 => null];
 
-					if (isset($outputFiles[$file])) {
+					if (isset($outputFiles[$file ?? ''])) {
 						throw new \Exception(
 							$file === null
 								? 'Option -o <format> without file name parameter can be used only once.'
-								: "Cannot specify output by -o into file '$file' more then once.",
+								: "Cannot specify output by -o into file '$file' more than once.",
 						);
 					} elseif ($file === null) {
 						$this->stdoutFormat = $format;
 					}
 
-					$outputFiles[$file] = true;
+					$outputFiles[$file ?? ''] = true;
 
 					return [$format, $file];
 				}],
 			],
 		);
 
-		if (isset($_SERVER['argv'])) {
-			if (($tmp = array_search('-l', $_SERVER['argv'], strict: true))
-				|| ($tmp = array_search('-log', $_SERVER['argv'], strict: true))
-				|| ($tmp = array_search('--log', $_SERVER['argv'], strict: true))
+		/** @var list<string> $argv */
+		$argv = $_SERVER['argv'] ?? [];
+		if ($argv) {
+			if (
+				($tmp = array_search('-l', $argv, strict: true))
+				|| ($tmp = array_search('-log', $argv, strict: true))
+				|| ($tmp = array_search('--log', $argv, strict: true))
 			) {
-				$_SERVER['argv'][$tmp] = '-o';
-				$_SERVER['argv'][$tmp + 1] = 'log:' . $_SERVER['argv'][$tmp + 1];
+				$argv[$tmp] = '-o';
+				$argv[$tmp + 1] = 'log:' . $argv[$tmp + 1];
 			}
 
-			if ($tmp = array_search('--tap', $_SERVER['argv'], strict: true)) {
-				unset($_SERVER['argv'][$tmp]);
-				$_SERVER['argv'] = array_merge($_SERVER['argv'], ['-o', 'tap']);
+			if ($tmp = array_search('--tap', $argv, strict: true)) {
+				unset($argv[$tmp]);
+				$argv = [...$argv, '-o', 'tap'];
 			}
+
+			$_SERVER['argv'] = $argv;
 		}
 
 		$this->options = $cmd->parse();
@@ -187,11 +212,12 @@ class CliTester
 
 	private function createPhpInterpreter(): void
 	{
-		$args = $this->options['-C'] ? [] : ['-n'];
+		$args = [];
 		if ($this->options['-c']) {
+			if (!$this->options['-C']) {
+				$args[] = '-n';
+			}
 			array_push($args, '-c', $this->options['-c']);
-		} elseif (!$this->options['--info'] && !$this->options['-C']) {
-			echo "Note: No php.ini is used.\n";
 		}
 
 		if (in_array($this->stdoutFormat, ['tap', 'junit'], true)) {
@@ -205,7 +231,7 @@ class CliTester
 		$this->interpreter = new PhpInterpreter($this->options['-p'], $args);
 
 		if ($error = $this->interpreter->getStartupError()) {
-			echo Dumper::color('red', "PHP startup error: $error") . "\n";
+			echo Ansi::colorize("PHP startup error: $error", 'red') . "\n";
 		}
 	}
 
@@ -215,15 +241,20 @@ class CliTester
 		$runner = new Runner($this->interpreter);
 		$runner->paths = $this->options['paths'];
 		$runner->threadCount = max(1, (int) $this->options['-j']);
+		$runner->timeout = $this->options['--timeout'] === null ? null : (float) $this->options['--timeout'];
 		$runner->stopOnFail = (bool) $this->options['--stop-on-fail'];
 		$runner->setTempDirectory($this->options['--temp']);
+
+		$slowest = $this->options['--slowest'] === null
+			? null
+			: ($this->options['--slowest'] === true ? 10 : max(1, (int) $this->options['--slowest']));
 
 		if ($this->stdoutFormat === null) {
 			$runner->outputHandlers[] = new Output\ConsolePrinter(
 				$runner,
 				(bool) $this->options['-s'],
-				'php://output',
-				(bool) $this->options['--cider'],
+				mode: $this->options['--cider'] ? Output\ConsolePrinter::ModeCider : Output\ConsolePrinter::ModeDots,
+				slowestCount: $slowest,
 			);
 		}
 
@@ -234,14 +265,15 @@ class CliTester
 					$runner,
 					(bool) $this->options['-s'],
 					$file,
-					(bool) $this->options['--cider'],
-					$format === 'console-lines',
+					mode: $format === 'console-lines' ? Output\ConsolePrinter::ModeLines : Output\ConsolePrinter::ModeDots,
+					slowestCount: $slowest,
 				),
+				'github' => $runner->outputHandlers[] = new Output\GitHubActionsPrinter($file),
 				'tap' => $runner->outputHandlers[] = new Output\TapPrinter($file),
 				'junit' => $runner->outputHandlers[] = new Output\JUnitPrinter($file),
 				'log' => $runner->outputHandlers[] = new Output\Logger($runner, $file),
 				'none' => null,
-				default => throw new \LogicException("Undefined output printer '$format'.'"),
+				default => throw new \LogicException("Undefined output printer '$format'."),
 			};
 		}
 
@@ -249,6 +281,15 @@ class CliTester
 			(function () use ($runner): void {
 				require func_get_arg(0);
 			})($this->options['--setup']);
+		}
+
+		// annotates failures in the pull request diff view when running on GitHub Actions
+		if (
+			$this->stdoutFormat === null
+			&& getenv('GITHUB_ACTIONS')
+			&& !array_filter($runner->outputHandlers, fn($handler) => $handler instanceof Output\GitHubActionsPrinter)
+		) {
+			$runner->outputHandlers[] = new Output\GitHubActionsPrinter;
 		}
 
 		return $runner;
@@ -263,7 +304,8 @@ class CliTester
 		}
 
 		file_put_contents($this->options['--coverage'], '');
-		$file = realpath($this->options['--coverage']);
+		$file = realpath($this->options['--coverage'])
+			?: throw new \RuntimeException("Cannot resolve path '{$this->options['--coverage']}'.");
 
 		[$engine, $version] = reset($engines);
 
@@ -283,22 +325,37 @@ class CliTester
 	}
 
 
-	private function finishCodeCoverage(string $file): void
+	/**
+	 * Generates the coverage report; returns false when it cannot be generated.
+	 */
+	private function finishCodeCoverage(string $file): bool
 	{
-		if (!in_array($this->stdoutFormat, ['none', 'tap', 'junit'], true)) {
+		// stdout with a machine-readable format must contain nothing else
+		$quiet = in_array($this->stdoutFormat, ['none', 'tap', 'junit'], true);
+		if (!$quiet) {
 			echo 'Generating code coverage report... ';
 		}
 
 		if (filesize($file) === 0) {
-			echo 'failed. Coverage file is empty. Do you call Tester\Environment::setup() in tests?' . "\n";
-			return;
+			$message = 'Coverage file is empty. Do you call Tester\Environment::setup() in tests?';
+			if ($quiet) {
+				file_put_contents('php://stderr', "Error: $message\n");
+			} else {
+				echo "failed. $message\n";
+			}
+
+			return false;
 		}
 
 		$generator = pathinfo($file, PATHINFO_EXTENSION) === 'xml'
 			? new CodeCoverage\Generators\CloverXMLGenerator($file, $this->options['--coverage-src'])
 			: new CodeCoverage\Generators\HtmlGenerator($file, $this->options['--coverage-src']);
 		$generator->render($file);
-		echo round($generator->getCoveredPercent()) . "% covered\n";
+		if (!$quiet) {
+			echo round($generator->getCoveredPercent()) . "% covered\n";
+		}
+
+		return true;
 	}
 
 
@@ -306,11 +363,12 @@ class CliTester
 	{
 		$prev = [];
 		$counter = 0;
+		$time = time();
 		while (true) {
 			$state = [];
 			foreach ($this->options['--watch'] as $directory) {
 				foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($directory)) as $file) {
-					if (substr($file->getExtension(), 0, 3) === 'php' && substr($file->getBasename(), 0, 1) !== '.') {
+					if (str_starts_with($file->getExtension(), 'php') && !str_starts_with($file->getBasename(), '.')) {
 						$state[(string) $file] = @filemtime((string) $file); // @ file could be deleted in the meantime
 					}
 				}
@@ -337,7 +395,11 @@ class CliTester
 				$idle .= ' sec';
 			}
 
-			echo 'Watching ' . implode(', ', $this->options['--watch']) . " (idle for $idle) " . str_repeat('.', ++$counter % 5) . "    \r";
+			echo 'Watching '
+				. implode(', ', $this->options['--watch'])
+				. " (idle for $idle) "
+				. str_repeat('.', ++$counter % 5)
+				. Ansi::clearLine();
 			sleep(2);
 		}
 	}
@@ -371,7 +433,7 @@ class CliTester
 		echo "\n";
 		echo $this->debugMode
 			? Dumper::dumpException($e)
-			: Dumper::color('white/red', 'Error: ' . $e->getMessage());
+			: Ansi::colorize('Error: ' . $e->getMessage(), 'white/red');
 		echo "\n";
 	}
 

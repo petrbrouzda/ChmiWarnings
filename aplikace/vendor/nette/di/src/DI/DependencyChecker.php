@@ -1,11 +1,9 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
-
-declare(strict_types=1);
 
 namespace Nette\DI;
 
@@ -13,10 +11,12 @@ use Nette;
 use Nette\Utils\Reflection;
 use ReflectionClass;
 use ReflectionMethod;
+use function count, is_object, is_string, sprintf;
+use const PHP_VERSION_ID;
 
 
 /**
- * Cache dependencies checker.
+ * Tracks and checks whether cached container dependencies have changed.
  */
 class DependencyChecker
 {
@@ -25,22 +25,24 @@ class DependencyChecker
 	/** @deprecated use DependencyChecker::Version */
 	public const VERSION = self::Version;
 
-	/** @var array<ReflectionClass|\ReflectionFunctionAbstract|string> */
+	/** @var array<ReflectionClass<object>|\ReflectionFunctionAbstract|string> */
 	private array $dependencies = [];
 
 
 	/**
 	 * Adds dependencies to the list.
+	 * @param  array<ReflectionClass<object>|\ReflectionFunctionAbstract|string>  $deps
 	 */
 	public function add(array $deps): static
 	{
-		$this->dependencies = array_merge($this->dependencies, $deps);
+		$this->dependencies = [...$this->dependencies, ...$deps];
 		return $this;
 	}
 
 
 	/**
 	 * Exports dependencies.
+	 * @return array{int, array<string, int|false>, array<string, int|false>, string[], string[], string}
 	 */
 	public function export(): array
 	{
@@ -54,12 +56,16 @@ class DependencyChecker
 					$all = [$name] + class_parents($name) + class_implements($name);
 					foreach ($all as &$item) {
 						$all += class_uses($item);
-						$phpFiles[] = (new ReflectionClass($item))->getFileName();
+						if ($file = (new ReflectionClass($item))->getFileName()) {
+							$phpFiles[] = $file;
+						}
 						$classes[$item] = true;
 					}
 				}
 			} elseif ($dep instanceof \ReflectionFunctionAbstract) {
-				$phpFiles[] = $dep->getFileName();
+				if ($file = $dep->getFileName()) {
+					$phpFiles[] = $file;
+				}
 				$functions[] = rtrim(Reflection::toString($dep), '()');
 
 			} else {
@@ -70,14 +76,18 @@ class DependencyChecker
 		$classes = array_keys($classes);
 		$functions = array_unique($functions, SORT_REGULAR);
 		$hash = self::calculateHash($classes, $functions);
-		$files = @array_map('filemtime', array_combine($files, $files)); // @ - file may not exist
-		$phpFiles = @array_map('filemtime', array_combine($phpFiles, $phpFiles)); // @ - file may not exist
+		$files = @array_map(filemtime(...), array_combine($files, $files)); // @ - file may not exist
+		$phpFiles = @array_map(filemtime(...), array_combine($phpFiles, $phpFiles)); // @ - file may not exist
 		return [self::Version, $files, $phpFiles, $classes, $functions, $hash];
 	}
 
 
 	/**
-	 * Are dependencies expired?
+	 * Checks whether the cached dependencies have changed since they were exported.
+	 * @param  array<string, int|false>  $files
+	 * @param  array<string, int|false>  $phpFiles
+	 * @param  list<string>  $classes
+	 * @param  list<string>  $functions
 	 */
 	public static function isExpired(
 		int $version,
@@ -89,9 +99,9 @@ class DependencyChecker
 	): bool
 	{
 		try {
-			$currentFiles = @array_map('filemtime', array_combine($tmp = array_keys($files), $tmp)); // @ - files may not exist
+			$currentFiles = @array_map(filemtime(...), array_combine($tmp = array_keys($files), $tmp)); // @ - files may not exist
 			$origPhpFiles = $phpFiles;
-			$phpFiles = @array_map('filemtime', array_combine($tmp = array_keys($phpFiles), $tmp)); // @ - files may not exist
+			$phpFiles = @array_map(filemtime(...), array_combine($tmp = array_keys($phpFiles), $tmp)); // @ - files may not exist
 			return $version !== self::Version
 				|| $files !== $currentFiles
 				|| ($phpFiles !== $origPhpFiles && $hash !== self::calculateHash($classes, $functions));
@@ -101,6 +111,10 @@ class DependencyChecker
 	}
 
 
+	/**
+	 * @param  string[]  $classes
+	 * @param  string[]  $functions
+	 */
 	private static function calculateHash(array $classes, array $functions): string
 	{
 		$hash = [];
@@ -152,6 +166,7 @@ class DependencyChecker
 				}
 
 				$uses = Reflection::getUseStatements($class);
+
 			} else {
 				$method = new \ReflectionFunction($name);
 				$uses = null;
@@ -166,10 +181,11 @@ class DependencyChecker
 			];
 		}
 
-		return md5(serialize($hash));
+		return hash('xxh128', serialize($hash));
 	}
 
 
+	/** @return array<int, array{string, string, bool, mixed}> */
 	private static function hashParameters(\ReflectionFunctionAbstract $method): array
 	{
 		$res = [];

@@ -1,13 +1,13 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester\CodeCoverage;
+
+use function ord;
 
 
 /**
@@ -55,7 +55,8 @@ class PhpParser
 	{
 		$tokens = \PhpToken::tokenize($code, TOKEN_PARSE);
 
-		$level = $classLevel = $functionLevel = null;
+		$level = 0;
+		$classLevel = $functionLevel = null;
 		$namespace = '';
 		$line = 1;
 
@@ -71,8 +72,9 @@ class PhpParser
 		while ($token = current($tokens)) {
 			next($tokens);
 			$line = $token->line;
+			$id = $token->is(T_ENUM) ? T_CLASS : $token->id; // enums are listed among classes
 
-			switch ($token->id) {
+			switch ($id) {
 				case T_NAMESPACE:
 					$namespace = self::fetch($tokens, [T_STRING, T_NAME_QUALIFIED]);
 					$namespace = ltrim($namespace . '\\', '\\');
@@ -82,9 +84,9 @@ class PhpParser
 				case T_INTERFACE:
 				case T_TRAIT:
 					if ($name = self::fetch($tokens, T_STRING)) {
-						if ($token->id === T_CLASS) {
+						if ($id === T_CLASS) {
 							$class = &$result->classes[$namespace . $name];
-						} elseif ($token->id === T_INTERFACE) {
+						} elseif ($id === T_INTERFACE) {
 							$class = &$result->interfaces[$namespace . $name];
 						} else {
 							$class = &$result->traits[$namespace . $name];
@@ -169,13 +171,17 @@ class PhpParser
 	}
 
 
+	/**
+	 * @param \PhpToken[]  $tokens
+	 * @param int[]|int  $take
+	 */
 	private static function fetch(array &$tokens, array|int $take): ?string
 	{
 		$res = null;
 		while ($token = current($tokens)) {
 			if ($token->is($take)) {
 				$res .= $token->text;
-			} elseif (!$token->is([T_DOC_COMMENT, T_WHITESPACE, T_COMMENT])) {
+			} elseif (!$token->is([T_DOC_COMMENT, T_WHITESPACE, T_COMMENT]) && $token->text !== '&') { // & of a function returning by reference
 				break;
 			}
 

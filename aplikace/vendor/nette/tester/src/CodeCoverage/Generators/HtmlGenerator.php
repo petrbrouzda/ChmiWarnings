@@ -1,15 +1,14 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester\CodeCoverage\Generators;
 
 use Tester\Helpers;
+use function count;
 
 
 /**
@@ -22,18 +21,21 @@ class HtmlGenerator extends AbstractGenerator
 		self::LineUntested => 'u', // untested
 		self::LineDead => 'dead', // dead code
 	];
-	private ?string $title;
+
+	/** @var list<object{name: string, file: string, lines: array<int, int>, coverage: int|float, total: int, class: string|null}> */
 	private array $files = [];
 
 
 	/**
-	 * @param  string  $file  path to coverage.dat file
-	 * @param  array   $sources  files/directories
+	 * @param  string    $file  path to coverage.dat file
+	 * @param  string[]  $sources  files/directories
 	 */
-	public function __construct(string $file, array $sources = [], ?string $title = null)
-	{
+	public function __construct(
+		string $file,
+		array $sources = [],
+		private ?string $title = null,
+	) {
 		parent::__construct($file, $sources);
-		$this->title = $title;
 	}
 
 
@@ -87,14 +89,14 @@ class HtmlGenerator extends AbstractGenerator
 					}
 				}
 
-				$coverage = round($covered * 100 / $total);
+				$coverage = $total ? round($covered * 100 / $total) : 100; // only dead code, nothing left uncovered
 				$this->totalSum += $total;
 				$this->coveredSum += $covered;
 			} else {
-				$this->totalSum += count(file($entry, FILE_SKIP_EMPTY_LINES));
+				$this->totalSum += count(file($entry, FILE_SKIP_EMPTY_LINES) ?: []);
 			}
 
-			$light = $total ? $total < 5 : count(file($entry)) < 50;
+			$light = $total ? $total < 5 : count(file($entry) ?: []) < 50;
 			$this->files[] = (object) [
 				'name' => str_replace($commonSourcesPath, '', $entry),
 				'file' => $entry,

@@ -2,6 +2,8 @@
  * This file is part of the Tracy (https://tracy.nette.org)
  */
 
+document.cookie = navigator.webdriver ? 'tracy-webdriver=1;path=/;SameSite=Lax' : 'tracy-webdriver=;path=/;Max-Age=0;SameSite=Lax';
+
 let requestId = document.currentScript.dataset.id,
 	ajaxCounter = 1,
 	baseUrl = location.href.split('#')[0];
@@ -14,14 +16,20 @@ let defaults = {
 	AutoRefresh: true,
 };
 
-function getOption(key)
-{
+function getOption(key) {
 	let global = window['Tracy' + key];
 	return global === undefined ? defaults[key] : global;
 }
 
-class Panel
-{
+function restoreJSON(key) {
+	try {
+		return JSON.parse(localStorage.getItem(key));
+	} catch {
+		return null; // ignore corrupt data
+	}
+}
+
+class Panel {
 	constructor(id) {
 		this.id = id;
 		this.elem = document.getElementById(this.id);
@@ -32,8 +40,9 @@ class Panel
 	init() {
 		let elem = this.elem;
 
-		this.init = function() {};
-		elem.innerHTML = elem.dataset.tracyContent;
+		this.init = function () {};
+		elem.innerHTML = elem.tracyContent = elem.dataset.tracyContent;
+		delete elem.dataset.tracyContent;
 		Tracy.Dumper.init(Debug.layer);
 		evalScripts(elem);
 
@@ -45,7 +54,7 @@ class Panel
 				}
 				this.focus();
 				this.peekPosition = false;
-			}
+			},
 		});
 
 		elem.addEventListener('mousedown', () => {
@@ -141,24 +150,28 @@ class Panel
 
 	toWindow() {
 		let offset = getOffset(this.elem);
-		offset.left += typeof window.screenLeft === 'number' ? window.screenLeft : (window.screenX + 10);
-		offset.top += typeof window.screenTop === 'number' ? window.screenTop : (window.screenY + 50);
+		offset.left += window.screenLeft;
+		offset.top += window.screenTop;
 
 		let win = window.open('', this.id.replace(/-/g, '_'), 'left=' + offset.left + ',top=' + offset.top
-		+ ',width=' + this.elem.offsetWidth + ',height=' + this.elem.offsetHeight + ',resizable=yes,scrollbars=yes');
+			+ ',width=' + this.elem.offsetWidth + ',height=' + this.elem.offsetHeight + ',resizable=yes,scrollbars=yes');
 		if (!win) {
 			return false;
 		}
 
 		let doc = win.document;
-		doc.write('<!DOCTYPE html><meta charset="utf-8">'
-		+ '<script src="' + (baseUrl.replace(/&/g, '&amp;').replace(/"/g, '&quot;')) + '_tracy_bar=js&amp;XDEBUG_SESSION_STOP=1" onload="Tracy.Dumper.init()" async></script>'
-		+ '<body id="tracy-debug">'
-		);
+		doc.head.appendChild(doc.createElement('meta')).setAttribute('charset', 'utf-8');
+		doc.body.id = 'tracy-debug';
+
+		let script = doc.createElement('script');
+		script.src = baseUrl + '_tracy_bar=js&XDEBUG_SESSION_STOP=1';
+		script.async = true;
+		script.addEventListener('load', () => win.Tracy.Dumper.init());
+		doc.head.appendChild(script);
 
 		let meta = this.elem.parentElement.lastElementChild;
 		doc.body.innerHTML = '<tracy-div itemscope>'
-			+ '<div class="tracy-panel tracy-mode-window" id="' + this.elem.id + '">' + this.elem.dataset.tracyContent + '</div>'
+			+ '<div class="tracy-panel tracy-mode-window" id="' + this.elem.id + '">' + this.elem.tracyContent + '</div>'
 			+ meta.outerHTML
 			+ '</tracy-div>';
 		evalScripts(doc.body);
@@ -166,13 +179,13 @@ class Panel
 			doc.title = this.elem.querySelector('h1').textContent;
 		}
 
-		win.addEventListener('beforeunload', () => {
+		win.addEventListener('pagehide', () => {
 			this.toPeek();
 			win.close(); // forces closing, can be invoked by F5
 		});
 
 		doc.addEventListener('keyup', (e) => {
-			if (e.keyCode === 27 && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+			if (e.key === 'Escape' && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
 				win.close();
 			}
 		});
@@ -190,7 +203,7 @@ class Panel
 	reposition(deltaX, deltaY) {
 		let pos = getPosition(this.elem);
 		if (pos.width) { // is visible?
-			setPosition(this.elem, {left: pos.left + (deltaX || 0), top: pos.top + (deltaY || 0)});
+			setPosition(this.elem, { left: pos.left + (deltaX || 0), top: pos.top + (deltaY || 0) });
 			if (this.is(Panel.RESIZED)) {
 				let size = getWindowSize();
 				this.elem.style.width = Math.min(size.width, pos.width) + 'px';
@@ -204,9 +217,9 @@ class Panel
 		let key = this.id.split(':')[0]; // remove :requestId part
 		let pos = getPosition(this.elem);
 		if (this.is(Panel.WINDOW)) {
-			localStorage.setItem(key, JSON.stringify({window: true}));
+			localStorage.setItem(key, JSON.stringify({ window: true }));
 		} else if (pos.width) { // is visible?
-			localStorage.setItem(key, JSON.stringify({right: pos.right, bottom: pos.bottom, width: pos.width, height: pos.height, zIndex: this.elem.style.zIndex - getOption('PanelZIndex'), resized: this.is(Panel.RESIZED)}));
+			localStorage.setItem(key, JSON.stringify({ right: pos.right, bottom: pos.bottom, width: pos.width, height: pos.height, zIndex: this.elem.style.zIndex - getOption('PanelZIndex'), resized: this.is(Panel.RESIZED) }));
 		} else {
 			localStorage.removeItem(key);
 		}
@@ -215,7 +228,7 @@ class Panel
 
 	restorePosition() {
 		let key = this.id.split(':')[0];
-		let pos = JSON.parse(localStorage.getItem(key));
+		let pos = restoreJSON(key);
 		if (!pos) {
 			this.elem.classList.add(Panel.PEEK);
 		} else if (pos.window) {
@@ -244,8 +257,7 @@ Panel.RESIZED = 'tracy-panel-resized';
 Panel.zIndexCounter = 1;
 
 
-class Bar
-{
+class Bar {
 	init() {
 		this.id = 'tracy-debug-bar';
 		this.elem = document.getElementById(this.id);
@@ -255,7 +267,7 @@ class Bar
 			draggedClass: 'tracy-dragged',
 			stop: () => {
 				this.savePosition();
-			}
+			},
 		});
 
 		this.elem.addEventListener('mousedown', (e) => {
@@ -267,7 +279,7 @@ class Bar
 
 		(new MutationObserver(() => {
 			this.restorePosition();
-		})).observe(this.elem, {childList: true, characterData: true, subtree: true});
+		})).observe(this.elem, { childList: true, characterData: true, subtree: true });
 	}
 
 
@@ -318,7 +330,7 @@ class Bar
 							left: getOffset(link).left + getPosition(link).width + 4 - pos.width,
 							top: this.isAtTop()
 								? getOffset(this.elem).top + getPosition(this.elem).height + 4
-								: getOffset(this.elem).top - pos.height - 4
+								: getOffset(this.elem).top - pos.height - 4,
 						});
 						panel.peekPosition = true;
 					}
@@ -359,7 +371,7 @@ class Bar
 	reposition(deltaX, deltaY) {
 		let pos = getPosition(this.elem);
 		if (pos.width) { // is visible?
-			setPosition(this.elem, {left: pos.left + (deltaX || 0), top: pos.top + (deltaY || 0)});
+			setPosition(this.elem, { left: pos.left + (deltaX || 0), top: pos.top + (deltaY || 0) });
 			this.savePosition();
 		}
 	}
@@ -368,14 +380,14 @@ class Bar
 	savePosition() {
 		let pos = getPosition(this.elem);
 		if (pos.width) { // is visible?
-			localStorage.setItem(this.id, JSON.stringify(this.isAtTop() ? {right: pos.right, top: pos.top} : {right: pos.right, bottom: pos.bottom}));
+			localStorage.setItem(this.id, JSON.stringify(this.isAtTop() ? { right: pos.right, top: pos.top } : { right: pos.right, bottom: pos.bottom }));
 		}
 	}
 
 
 	restorePosition() {
-		let pos = JSON.parse(localStorage.getItem(this.id));
-		setPosition(this.elem, pos || {right: 0, bottom: 0});
+		let pos = restoreJSON(this.id);
+		setPosition(this.elem, pos || { right: 0, bottom: 0 });
 		this.savePosition();
 	}
 
@@ -387,8 +399,7 @@ class Bar
 }
 
 
-class Debug
-{
+class Debug {
 	static init(content) {
 		Debug.bar = new Bar;
 		Debug.panels = {};
@@ -409,6 +420,7 @@ class Debug
 		Debug.captureAjax();
 
 		Tracy.TableSort.init();
+		Tracy.Tabs.init();
 	}
 
 
@@ -469,7 +481,7 @@ class Debug
 			size = newSize;
 		});
 
-		window.addEventListener('unload', () => {
+		window.addEventListener('pagehide', () => {
 			for (let id in Debug.panels) {
 				Debug.panels[id].savePosition();
 			}
@@ -483,23 +495,26 @@ class Debug
 		}
 		let oldOpen = XMLHttpRequest.prototype.open;
 
-		XMLHttpRequest.prototype.open = function() {
+		XMLHttpRequest.prototype.open = function () {
 			oldOpen.apply(this, arguments);
 
 			if (getOption('AutoRefresh') && new URL(arguments[1], location.origin).host === location.host) {
-				let reqId = Tracy.getAjaxHeader();
-				this.setRequestHeader('X-Tracy-Ajax', reqId);
-				this.addEventListener('load', function() {
-					if (this.getAllResponseHeaders().match(/^X-Tracy-Ajax: 1/mi)) {
-						Debug.loadScript(baseUrl + '_tracy_bar=content-ajax.' + reqId + '&XDEBUG_SESSION_STOP=1&v=' + Math.random());
-					}
-				});
+				this.tracyReqId = Tracy.getAjaxHeader();
+				this.setRequestHeader('X-Tracy-Ajax', this.tracyReqId);
+				if (!this.tracyLoadListener) { // open() may be called repeatedly on the same instance
+					this.tracyLoadListener = true;
+					this.addEventListener('load', function () {
+						if (this.getAllResponseHeaders().match(/^X-Tracy-Ajax: 1/mi)) {
+							Debug.loadScript(baseUrl + '_tracy_bar=content-ajax.' + this.tracyReqId + '&XDEBUG_SESSION_STOP=1&v=' + Math.random());
+						}
+					});
+				}
 			}
 		};
 
 		let oldFetch = window.fetch;
-		window.fetch = function(request, options) {
-			request = request instanceof Request ? request : new Request(request, options || {});
+		window.fetch = function (request, options) {
+			request = new Request(request, options);
 			let reqId = request.headers.get('X-Tracy-Ajax');
 
 			if (getOption('AutoRefresh') && !reqId && new URL(request.url, location.origin).host === location.host) {
@@ -536,6 +551,7 @@ function evalScripts(elem) {
 			let dolly = document.createElement('script');
 			dolly.textContent = script.textContent;
 			(document.body || document.documentElement).appendChild(dolly);
+			dolly.remove();
 			script.tracyEvaluated = true;
 		}
 	});
@@ -548,14 +564,14 @@ function draggable(elem, options) {
 	let dE = document.documentElement, started, deltaX, deltaY, clientX, clientY;
 	options = options || {};
 
-	let redraw = function () {
+	let redraw = () => {
 		if (dragging) {
-			setPosition(elem, {left: clientX + deltaX, top: clientY + deltaY});
+			setPosition(elem, { left: clientX + deltaX, top: clientY + deltaY });
 			requestAnimationFrame(redraw);
 		}
 	};
 
-	let onMove = function(e) {
+	let onMove = (e) => {
 		if (e.buttons === 0) {
 			return onEnd(e);
 		}
@@ -574,7 +590,7 @@ function draggable(elem, options) {
 		return false;
 	};
 
-	let onEnd = function(e) {
+	let onEnd = (e) => {
 		if (started) {
 			if (options.draggedClass) {
 				elem.classList.remove(options.draggedClass);
@@ -591,7 +607,7 @@ function draggable(elem, options) {
 		return false;
 	};
 
-	let onStart = function(e) {
+	let onStart = (e) => {
 		e.preventDefault();
 		e.stopPropagation();
 
@@ -631,9 +647,10 @@ function draggable(elem, options) {
 
 // returns total offset for element
 function getOffset(elem) {
-	let res = {left: elem.offsetLeft, top: elem.offsetTop};
+	let res = { left: elem.offsetLeft, top: elem.offsetTop };
 	while (elem = elem.offsetParent) { // eslint-disable-line no-cond-assign
-		res.left += elem.offsetLeft; res.top += elem.offsetTop;
+		res.left += elem.offsetLeft;
+		res.top += elem.offsetTop;
 	}
 	return res;
 }
@@ -642,7 +659,7 @@ function getOffset(elem) {
 function getWindowSize() {
 	return {
 		width: document.documentElement.clientWidth,
-		height: document.compatMode === 'BackCompat' ? window.innerHeight : document.documentElement.clientHeight
+		height: document.compatMode === 'BackCompat' ? window.innerHeight : document.documentElement.clientHeight,
 	};
 }
 
@@ -670,7 +687,7 @@ function getPosition(elem) {
 		right: win.width - elem.offsetWidth - elem.offsetLeft,
 		bottom: win.height - elem.offsetHeight - elem.offsetTop,
 		width: elem.offsetWidth,
-		height: elem.offsetHeight
+		height: elem.offsetHeight,
 	};
 }
 

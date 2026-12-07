@@ -1,32 +1,31 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\DI\Definitions;
 
 use Nette;
+use Nette\DI\Definition;
+use function is_array, is_string;
 
 
 /**
  * Assignment or calling statement.
  *
- * @property string|array|Definition|Reference|null $entity
+ * @property string|array{string|Definition|Reference|Statement,string}|Definition|Reference|null $entity
  */
 final class Statement implements Nette\Schema\DynamicParameter
 {
 	use Nette\SmartObject;
 
-	public array $arguments;
-	private string|array|Definition|Reference|null $entity;
-
-
-	public function __construct(string|array|Definition|Reference|null $entity, array $arguments = [])
-	{
+	public function __construct(
+		private string|array|Definition|Reference|null $entity,
+		/** @var array<mixed> */
+		public array $arguments = [],
+	) {
 		if (
 			$entity !== null
 			&& !is_string($entity) // Class, @service, not, tags, types, PHP literal, entity::member
@@ -38,7 +37,8 @@ final class Statement implements Nette\Schema\DynamicParameter
 					|| $entity[0] instanceof self
 					|| $entity[0] instanceof Reference
 					|| $entity[0] instanceof Definition)
-			)) {
+			)
+		) {
 			throw new Nette\InvalidArgumentException('Argument is not valid Statement entity.');
 		}
 
@@ -54,10 +54,10 @@ final class Statement implements Nette\Schema\DynamicParameter
 		}
 
 		$this->entity = $entity;
-		$this->arguments = $arguments;
 	}
 
 
+	/** @return string|array{string|Definition|Reference|Statement, string}|Definition|Reference|null */
 	public function getEntity(): string|array|Definition|Reference|null
 	{
 		return $this->entity;

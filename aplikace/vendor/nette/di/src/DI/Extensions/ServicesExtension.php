@@ -1,18 +1,16 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\DI\Extensions;
 
 use Nette;
-use Nette\DI\Definitions;
+use Nette\DI\{Definitions, Helpers};
 use Nette\DI\Definitions\Statement;
-use Nette\DI\Helpers;
+use function is_array, is_int, is_string;
 
 
 /**
@@ -34,6 +32,7 @@ final class ServicesExtension extends Nette\DI\CompilerExtension
 
 	/**
 	 * Loads list of service definitions.
+	 * @param  mixed[]  $config
 	 */
 	public function loadDefinitions(array $config): void
 	{
@@ -113,6 +112,10 @@ final class ServicesExtension extends Nette\DI\CompilerExtension
 		if (isset($config->inject)) {
 			$definition->addTag(InjectExtension::TagInject, $config->inject);
 		}
+
+		if (isset($config->lazy)) {
+			$definition->lazy = $config->lazy;
+		}
 	}
 
 
@@ -185,7 +188,7 @@ final class ServicesExtension extends Nette\DI\CompilerExtension
 				if ($reference instanceof Statement) {
 					$config->references[$name] = '@' . $this->getContainerBuilder()
 						->addDefinition(null)
-						->setFactory($reference)
+						->setCreator($reference)
 						->setAutowired(false)
 						->getName();
 				}
@@ -208,7 +211,7 @@ final class ServicesExtension extends Nette\DI\CompilerExtension
 	}
 
 
-	private function updateDefinition(Definitions\Definition $definition, \stdClass $config): void
+	private function updateDefinition(Nette\DI\Definition $definition, \stdClass $config): void
 	{
 		if (isset($config->autowired)) {
 			$definition->setAutowired($config->autowired);
@@ -230,11 +233,11 @@ final class ServicesExtension extends Nette\DI\CompilerExtension
 	}
 
 
-	private function convertKeyToName($key): ?string
+	private function convertKeyToName(int|string $key): ?string
 	{
 		if (is_int($key)) {
 			return null;
-		} elseif (preg_match('#^@[\w\\\\]+$#D', $key)) {
+		} elseif (preg_match('#^@[\w\\\]+$#D', $key)) {
 			return $this->getContainerBuilder()->getByType(substr($key, 1), throw: true);
 		}
 
@@ -242,7 +245,7 @@ final class ServicesExtension extends Nette\DI\CompilerExtension
 	}
 
 
-	private function retrieveDefinition(?string $name, \stdClass $config): Definitions\Definition
+	private function retrieveDefinition(?string $name, \stdClass $config): Nette\DI\Definition
 	{
 		$builder = $this->getContainerBuilder();
 		if (!empty($config->reset['all'])) {

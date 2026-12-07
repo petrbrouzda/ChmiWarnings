@@ -77,9 +77,8 @@
 		text-decoration: none;
 	}
 
-	code {
-		display: block;
-		white-space: nowrap;
+	pre {
+		margin: 0;
 		position: relative;
 	}
 
@@ -216,8 +215,7 @@
 
 <?php
 
-function assignArrayByPath(array &$arr, stdClass $info, string $value): void
-{
+$assignArrayByPath = function (array &$arr, stdClass $info, string $value): void {
 	$keys = explode(DIRECTORY_SEPARATOR, $info->name);
 
 	$currentFile = '';
@@ -232,29 +230,48 @@ function assignArrayByPath(array &$arr, stdClass $info, string $value): void
 		$arr['coverage'] = isset($arr['coverage']) ? $arr['coverage'] + $info->coverage : $info->coverage;
 	}
 	$arr = $value;
-}
+};
 
 $jsonData = [];
 $directories = [];
 $allLinesCount = 0;
 foreach ($files as $id => $info) {
-	$code = file_get_contents($info->file);
-	$lineCount = substr_count($code, "\n") + 1;
+	$code = Tester\Helpers::readFile($info->file);
+	$lineCount = substr_count($code, "\n") + (str_ends_with($code, "\n") ? 0 : 1);
 	$digits = ceil(log10($lineCount)) + 1;
 
 	$allLinesCount += $lineCount;
 
 	$currentId = "F{$id}";
-	assignArrayByPath($directories, $info, $currentId);
+	$assignArrayByPath($directories, $info, $currentId);
+
+	$html = highlight_string($code, true);
+	if (PHP_VERSION_ID < 80300) {  // Normalize to HTML introduced by PHP 8.3
+		$html = preg_replace(
+			[
+				'#^<code><span style="color: (.+?)">\n<span#',
+				'#<br />#',
+				'#&nbsp;#',
+				'#</span>\n</span>\n</code>$#'
+			],
+			[
+				'<code style="color: $1"><span',
+				"\n",
+				' ',
+				'</span></code>',
+			],
+			$html,
+		);
+		$html = "<pre>$html</pre>";
+	}
 
 	$data = (array) $info;
 	$data['digits'] = $digits;
 	$data['lineCount'] = $lineCount;
-	$data['content'] = strtr(highlight_string($code, true), [
-		'<code>' => "<code style='margin-left: {$digits}em'>",
+	$data['content'] = strtr($html, [
+		'<pre>' => "<pre style='margin-left: {$digits}em'>",
 		'<span style="color: ' => '<i class="',
 		'</span>' => '</i>',
-		'<br />' => '<br>',
 	]);
 	$jsonData[$currentId] = $data;
 } ?>
@@ -363,6 +380,8 @@ foreach ($files as $id => $info) {
 			isDirectoriesInitialized = true;
 		}
 
+		let directoryCounter = 0;
+
 		function createDirectory(directory) {
 			let out = '';
 			Object.keys(directory).sort(function(a, b) {
@@ -378,24 +397,25 @@ foreach ($files as $id => $info) {
 				let id, coverage;
 				let isFile = typeof dir === 'string';
 				if (isFile) {
-					id = dir;
+					id = 'D' + dir;
 					dir = _files[dir];
 					coverage = dir.coverage;
 				} else {
-					id = null;
+					id = 'T' + (++directoryCounter); // paths may contain characters not usable in an id
 					coverage = dir.count === 0 ? 0 : Math.round(dir.coverage / dir.count);
 				}
 
-				let html = createFileInfo(isFile ? ('D' + id) : dir.name, {
+				let html = createFileInfo(id, {
 					coverage: coverage,
-					name: isFile ? i : (i + ' <small>(' + dir.count + ')</small>'),
+					name: i,
+					count: isFile ? null : dir.count,
 					class: isFile ? dir.class : 'dir',
 				}, isFile ? 'toggle' : 'toggle-dir');
 
 				if (isFile) {
-					html += '<div class="code" id="D' + id + '"></div>';
+					html += '<div class="code" id="' + id + '"></div>';
 				} else {
-					html += '<div class="directory" id="' + dir.name + '">' + createDirectory(dir.files) + '</div>';
+					html += '<div class="directory" id="' + id + '">' + createDirectory(dir.files) + '</div>';
 				}
 
 				out += '<div>' + html + '</div>';
@@ -429,9 +449,13 @@ foreach ($files as $id => $info) {
 				'<tbody><tr' + (file.class ? (' class="' + file.class + '"') : '') + '>' +
 				'<td class="number"><small>' + file.coverage + ' %</small></td>' +
 				'<td><div class="bar"><div style="width: ' + file.coverage + '%"></div></div></td>' +
-				'<td><a href="#' + id + '" class="' + toggleClass + '">' + file.name + '</a></td>' +
+				'<td><a href="#' + id + '" class="' + toggleClass + '">' + escapeHtml(file.name) + (file.count ? ' <small>(' + file.count + ')</small>' : '') + '</a></td>' +
 				'</tr>' +
 				'</tbody></table>';
+		}
+
+		function escapeHtml(s) {
+			return String(s).replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';');
 		}
 
 		function initFileContent(el) {
@@ -449,7 +473,7 @@ foreach ($files as $id => $info) {
 			let aside = '';
 			let prevClass = null;
 			let closeTag = '', buffer = '';
-			for (let i = 1; i < file.lineCount; i++) {
+			for (let i = 1; i <= file.lineCount; i++) {
 				let currentClass = file.lines[i] && classes[file.lines[i]] ? classes[file.lines[i]] : '';
 				if (currentClass !== prevClass) {
 					aside += (buffer + closeTag);

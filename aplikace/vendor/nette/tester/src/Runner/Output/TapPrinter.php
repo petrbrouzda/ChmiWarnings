@@ -1,11 +1,9 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
-
-declare(strict_types=1);
 
 namespace Tester\Runner\Output;
 
@@ -14,28 +12,26 @@ use Tester\Runner\Test;
 
 
 /**
- * Test Anything Protocol, http://testanything.org
+ * Outputs test results in Test Anything Protocol format (http://testanything.org).
  */
 class TapPrinter implements Tester\Runner\OutputHandler
 {
 	/** @var resource */
 	private $file;
+
+	/** @var array<int, int>  result type (Test::*) => count */
 	private array $results;
 
 
 	public function __construct(?string $file = null)
 	{
-		$this->file = fopen($file ?: 'php://output', 'w');
+		$this->file = fopen($file ?? 'php://output', 'w') ?: throw new \RuntimeException("Cannot open file '$file' for writing.");
 	}
 
 
 	public function begin(): void
 	{
-		$this->results = [
-			Test::Passed => 0,
-			Test::Skipped => 0,
-			Test::Failed => 0,
-		];
+		$this->results = [Test::Passed => 0, Test::Skipped => 0, Test::Failed => 0];
 		fwrite($this->file, "TAP version 13\n");
 	}
 
@@ -48,7 +44,7 @@ class TapPrinter implements Tester\Runner\OutputHandler
 	public function finish(Test $test): void
 	{
 		$this->results[$test->getResult()]++;
-		$message = str_replace("\n", "\n# ", trim((string) $test->message));
+		$message = str_replace("\n", "\n# ", trim(Tester\Ansi::stripAnsi((string) $test->message)));
 		$outputs = [
 			Test::Passed => "ok {$test->getSignature()}",
 			Test::Skipped => "ok {$test->getSignature()} #skip $message",

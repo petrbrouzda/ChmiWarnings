@@ -1,18 +1,16 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\DI;
 
 use Nette;
-use Nette\DI\Definitions\Reference;
-use Nette\DI\Definitions\Statement;
+use Nette\DI\Definitions\{Reference, Statement};
 use Nette\PhpGenerator as Php;
+use function is_array, is_object, is_string, sprintf;
 
 
 /**
@@ -20,13 +18,12 @@ use Nette\PhpGenerator as Php;
  */
 class PhpGenerator
 {
-	private ContainerBuilder $builder;
 	private ?string $className = null;
 
 
-	public function __construct(ContainerBuilder $builder)
-	{
-		$this->builder = $builder;
+	public function __construct(
+		private readonly ContainerBuilder $builder,
+	) {
 	}
 
 
@@ -38,11 +35,14 @@ class PhpGenerator
 		$this->className = $className;
 		$class = new Php\ClassType($this->className);
 		$class->setExtends(Container::class);
-		$class->inheritMethod('__construct')
+		$manipulator = new Php\ClassManipulator($class);
+		$manipulator->inheritMethod('__construct')
 			->addBody('parent::__construct($params);');
 
 		foreach ($this->builder->exportMeta() as $key => $value) {
-			$class->inheritProperty($key)->setValue($value);
+			$manipulator->inheritProperty($key)
+				->setComment(null)
+				->setValue($value);
 		}
 
 		$definitions = $this->builder->getDefinitions();
@@ -53,10 +53,9 @@ class PhpGenerator
 		}
 
 		$class->getMethod(Container::getMethodName(ContainerBuilder::ThisContainer))
-			->setReturnType($className)
 			->setBody('return $this;');
 
-		$class->inheritMethod('initialize');
+		$manipulator->inheritMethod('initialize');
 
 		return $class;
 	}
@@ -64,11 +63,13 @@ class PhpGenerator
 
 	public function toString(Php\ClassType $class): string
 	{
-		return '/** @noinspection PhpParamsInspection,PhpMethodMayBeStaticInspection */
+		return <<<'XX'
+			/** @noinspection PhpParamsInspection,PhpMethodMayBeStaticInspection */
 
-declare(strict_types=1);
+			declare(strict_types=1);
 
-' . $class->__toString();
+
+			XX . $class->__toString();
 	}
 
 
@@ -83,9 +84,10 @@ declare(strict_types=1);
 	}
 
 
-	public function generateMethod(Definitions\Definition $def): Php\Method
+	public function generateMethod(Definition $def): Php\Method
 	{
 		$name = $def->getName();
+		assert($name !== null);
 		try {
 			$method = new Php\Method(Container::getMethodName($name));
 			$method->setPublic();
@@ -156,6 +158,7 @@ declare(strict_types=1);
 
 	/**
 	 * Formats PHP statement.
+	 * @param  array<mixed>  $args
 	 * @internal
 	 */
 	public function formatPhp(string $statement, array $args): string
@@ -164,6 +167,10 @@ declare(strict_types=1);
 	}
 
 
+	/**
+	 * @param  array<mixed>  $args
+	 * @return array<mixed>
+	 */
 	public function convertArguments(array $args): array
 	{
 		array_walk_recursive($args, function (&$val): void {
@@ -181,7 +188,8 @@ declare(strict_types=1);
 				}
 			} elseif (
 				is_object($val)
-				&& !$val instanceof Php\Literal && !$val instanceof \stdClass && !$val instanceof \UnitEnum
+				&& !$val instanceof Php\Literal && !$val instanceof \DateTimeInterface
+				&& (new \ReflectionObject($val))->getProperties(\ReflectionProperty::IS_PRIVATE | \ReflectionProperty::IS_PROTECTED)
 			) {
 				trigger_error(sprintf('Nette DI: suspicious dumping of objects %s when generating the container', $val::class));
 			}

@@ -1,16 +1,15 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\PhpGenerator\Traits;
 
 use Nette;
 use Nette\PhpGenerator\TraitUse;
+use function func_num_args, is_array;
 
 
 /**
@@ -22,7 +21,10 @@ trait TraitsAware
 	private array $traits = [];
 
 
-	/** @param  TraitUse[]  $traits */
+	/**
+	 * Replaces all traits.
+	 * @param list<TraitUse>  $traits
+	 */
 	public function setTraits(array $traits): static
 	{
 		(function (TraitUse ...$traits) {})(...$traits);
@@ -35,13 +37,17 @@ trait TraitsAware
 	}
 
 
-	/** @return TraitUse[] */
+	/** @return array<string, TraitUse> */
 	public function getTraits(): array
 	{
 		return $this->traits;
 	}
 
 
+	/**
+	 * Adds a trait use statement.
+	 * @throws Nette\InvalidStateException if the trait already exists
+	 */
 	public function addTrait(string $name): TraitUse
 	{
 		if (isset($this->traits[$name])) {
@@ -49,7 +55,8 @@ trait TraitsAware
 		}
 		$this->traits[$name] = $trait = new TraitUse($name);
 		if (func_num_args() > 1 && is_array(func_get_arg(1))) { // back compatibility
-			array_map(fn($item) => $trait->addResolution($item), func_get_arg(1));
+			trigger_error('Passing second argument to ' . __METHOD__ . '() is deprecated, use addResolution() instead.');
+			array_map($trait->addResolution(...), func_get_arg(1));
 		}
 
 		return $trait;
@@ -60,5 +67,11 @@ trait TraitsAware
 	{
 		unset($this->traits[$name]);
 		return $this;
+	}
+
+
+	public function hasTrait(string $name): bool
+	{
+		return isset($this->traits[$name]);
 	}
 }

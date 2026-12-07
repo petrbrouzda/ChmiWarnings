@@ -1,41 +1,35 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\Application\UI;
 
 use Nette;
+use function sprintf;
 
 
 /**
  * Control is renderable Presenter component.
  *
- * @property-read Template|Nette\Bridges\ApplicationLatte\DefaultTemplate|\stdClass $template
+ * @property-read Nette\Bridges\ApplicationLatte\DefaultTemplate $template
  */
 abstract class Control extends Component implements Renderable
 {
-	/** @var bool */
-	public $snippetMode;
+	public bool $snippetMode = false;
+	private TemplateFactory $templateFactory;
+	private Template $template;
 
-	/** @var TemplateFactory */
-	private $templateFactory;
-
-	/** @var Template */
-	private $template;
-
-	/** @var array */
-	private $invalidSnippets = [];
+	/** @var array<string, bool> */
+	private array $invalidSnippets = [];
 
 
 	/********************* template factory ****************d*g**/
 
 
-	final public function setTemplateFactory(TemplateFactory $templateFactory)
+	final public function setTemplateFactory(TemplateFactory $templateFactory): static
 	{
 		$this->templateFactory = $templateFactory;
 		return $this;
@@ -44,7 +38,7 @@ abstract class Control extends Component implements Renderable
 
 	final public function getTemplate(): Template
 	{
-		if ($this->template === null) {
+		if (!isset($this->template)) {
 			$this->template = $this->createTemplate();
 		}
 
@@ -53,36 +47,40 @@ abstract class Control extends Component implements Renderable
 
 
 	/**
-	 * @param  string  $class
+	 * @template T of Template
+	 * @param ?class-string<T>  $class
+	 * @return ($class is null ? Template : T)
 	 */
-	protected function createTemplate(/*string $class = null*/): Template
+	protected function createTemplate(?string $class = null): Template
 	{
-		$class = func_num_args() // back compatibility
-			? func_get_arg(0)
-			: $this->formatTemplateClass();
-		$templateFactory = $this->templateFactory ?: $this->getPresenter()->getTemplateFactory();
+		$class ??= $this->formatTemplateClass();
+		$templateFactory = $this->templateFactory ?? $this->getPresenter()->getTemplateFactory();
 		return $templateFactory->createTemplate($this, $class);
 	}
 
 
+	/** @return ?class-string<Template> */
 	public function formatTemplateClass(): ?string
 	{
 		return $this->checkTemplateClass(preg_replace('#Control$#', '', static::class) . 'Template');
 	}
 
 
-	/** @internal */
+	/**
+	 * @internal
+	 * @return ?class-string<Template>
+	 */
 	protected function checkTemplateClass(string $class): ?string
 	{
 		if (!class_exists($class)) {
 			return null;
-		} elseif (!is_a($class, Template::class, true)) {
+		} elseif (!is_a($class, Template::class, allow_string: true)) {
 			trigger_error(sprintf(
 				'%s: class %s was found but does not implement the %s, so it will not be used for the template.',
 				static::class,
 				$class,
-				Template::class
-			), E_USER_NOTICE);
+				Template::class,
+			));
 			return null;
 		} else {
 			return $class;
@@ -90,10 +88,7 @@ abstract class Control extends Component implements Renderable
 	}
 
 
-	/**
-	 * Descendant can override this method to customize template compile-time filters.
-	 * @deprecated
-	 */
+	#[\Deprecated]
 	public function templatePrepareFilters(Template $template): void
 	{
 	}
@@ -101,19 +96,18 @@ abstract class Control extends Component implements Renderable
 
 	/**
 	 * Saves the message to template, that can be displayed after redirect.
-	 * @param  string|\stdClass|Nette\HtmlStringable  $message
 	 */
-	public function flashMessage($message, string $type = 'info'): \stdClass
+	public function flashMessage(string|\stdClass|\Stringable $message, string $type = 'info'): \stdClass
 	{
 		$id = $this->getParameterId('flash');
 		$flash = $message instanceof \stdClass ? $message : (object) [
 			'message' => $message,
 			'type' => $type,
 		];
-		$messages = $this->getPresenter()->getFlashSession()->$id;
+		$messages = $this->getPresenter()->getFlashSession()->get($id);
 		$messages[] = $flash;
 		$this->getTemplate()->flashes = $messages;
-		$this->getPresenter()->getFlashSession()->$id = $messages;
+		$this->getPresenter()->getFlashSession()->set($id, $messages);
 		return $flash;
 	}
 
@@ -146,7 +140,7 @@ abstract class Control extends Component implements Renderable
 		if ($snippet !== null) {
 			return $this->invalidSnippets[$snippet] ?? isset($this->invalidSnippets["\0"]);
 
-		} elseif (count($this->invalidSnippets) > 0) {
+		} elseif ($this->invalidSnippets !== []) {
 			return true;
 		}
 

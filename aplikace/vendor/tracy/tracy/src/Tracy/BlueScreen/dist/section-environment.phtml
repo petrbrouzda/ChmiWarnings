@@ -1,0 +1,152 @@
+<?php declare(strict_types=1);
+
+use Tracy\BlueScreen;
+use Tracy\Dumper;
+/** @var callable $dump */
+/** @var bool $showEnvironment */
+/** @var mixed[][] $obStatus */
+/** @var Tracy\BlueScreen $blueScreen */
+echo "\n";
+if (!$showEnvironment) /* pos 8:1 */ return;
+$constants = get_defined_constants(true)['user'] ?? [] /* pos 9:1 */;
+echo '
+<section class="tracy-section">
+	<h2 class="tracy-section-label">
+		<a href="#" data-tracy-ref="^+" class="tracy-toggle tracy-collapsed">Environment</a>
+	</h2>
+
+	<div class="tracy-section-panel tracy-collapsed">
+		<div class="tracy-tabs">
+			<ul class="tracy-tab-bar">
+				<li class="tracy-tab-label tracy-active"><a href="#">$_SERVER</a></li>
+';
+if ($_SESSION ?? null) /* pos 20:9 */ {
+	echo '				<li class="tracy-tab-label"><a href="#">$_SESSION</a></li>
+';
+}
+if ($constants) /* pos 21:9 */ {
+	echo '				<li class="tracy-tab-label"><a href="#">Constants</a></li>
+';
+}
+echo '				<li class="tracy-tab-label"><a href="#">Configuration</a></li>
+';
+if ($obStatus) /* pos 23:9 */ {
+	echo '				<li class="tracy-tab-label"><a href="#">Output buffers</a></li>
+';
+}
+echo '			</ul>
+
+			<div>
+				<div class="tracy-tab-panel tracy-pane tracy-active">
+					<table class="tracy-sortable">
+';
+foreach ($_SERVER as $k => $v) /* pos 29:11 */ {
+	echo '						<tr>
+							<th>';
+	echo Tracy\Helpers::escapeHtml($k) /* pos 30:12 */;
+	echo '</th>
+							<td>';
+	echo $dump(is_string($v) && in_array($k, BlueScreen::UrlVariables, true) ? $blueScreen->hideSensitiveQuery($v) : $v, $k) /* pos 31:12 */;
+	echo '</td>
+						</tr>
+';
+
+}
+
+echo '					</table>
+				</div>
+
+';
+if ($_SESSION ?? null) /* pos 36:10 */ {
+	echo '				<div class="tracy-tab-panel">
+					<div class="tracy-pane">
+						<table class="tracy-sortable">
+';
+	foreach ($_SESSION as $k => $v) /* pos 39:12 */ {
+		echo '							<tr>
+								<th>';
+		echo Tracy\Helpers::escapeHtml($k) /* pos 40:13 */;
+		echo '</th>
+								<td>';
+		if ($k === '__NF') /* pos 41:13 */ {
+			echo '<i>Nette Session</i>';
+		} else /* pos 41:51 */ {
+			echo $dump($v, $k) /* pos 41:57 */;
+		}
+		echo '</td>
+							</tr>
+';
+
+	}
+
+	echo '						</table>
+					</div>
+
+';
+	if (!empty($_SESSION['__NF']['DATA'])) /* pos 46:6 */ {
+		echo '					<h3>Nette Session</h3>
+					<div class="tracy-pane">
+						<table class="tracy-sortable">
+';
+		foreach ($_SESSION['__NF']['DATA'] as $k => $v) /* pos 50:13 */ {
+			echo '							<tr>
+								<th>';
+			echo Tracy\Helpers::escapeHtml($k) /* pos 51:14 */;
+			echo '</th>
+								<td>';
+			echo $dump($v, $k) /* pos 52:14 */;
+			echo '</td>
+							</tr>
+';
+
+		}
+
+		echo '						</table>
+					</div>
+';
+	}
+	echo '				</div>
+';
+}
+echo "\n";
+if ($constants) /* pos 59:10 */ {
+	echo '				<div class="tracy-tab-panel tracy-pane">
+					<table class="tracy-sortable">
+';
+	foreach ($constants as $k => $v) /* pos 61:11 */ {
+		echo '						<tr>
+							<th>';
+		echo Tracy\Helpers::escapeHtml($k) /* pos 62:12 */;
+		echo '</th>
+							<td>';
+		echo $dump($v, $k) /* pos 63:12 */;
+		echo '</td>
+						</tr>
+';
+
+	}
+
+	echo '					</table>
+				</div>
+';
+}
+echo '
+				<div class="tracy-tab-panel">
+';
+$blueScreen->renderPhpInfo() /* pos 69:6 */;
+echo '				</div>
+
+';
+if ($obStatus) /* pos 72:10 */ {
+	echo '				<div class="tracy-tab-panel tracy-pane">
+					';
+	echo Dumper::toHtml($obStatus, [Dumper::COLLAPSE_COUNT => 10]) /* pos 73:6 */;
+	echo '
+				</div>
+';
+}
+echo '			</div>
+		</div>
+	</div>
+</section>
+';

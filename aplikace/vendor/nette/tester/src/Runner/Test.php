@@ -1,17 +1,17 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester\Runner;
+
+use function is_array, is_int;
 
 
 /**
- * Test represents one result.
+ * Represents a single test and its execution result.
  */
 class Test
 {
@@ -28,22 +28,22 @@ class Test
 		PASSED = self::Passed,
 		SKIPPED = self::Skipped;
 
-	public ?string $title;
 	public ?string $message = null;
 	public string $stdout = '';
 	public string $stderr = '';
-	private string $file;
+
+	/** @var self::Prepared|self::Failed|self::Passed|self::Skipped */
 	private int $result = self::Prepared;
 	private ?float $duration = null;
 
-	/** @var string[]|string[][] */
+	/** @var list<string|array{string, string}> */
 	private $args = [];
 
 
-	public function __construct(string $file, ?string $title = null)
-	{
-		$this->file = $file;
-		$this->title = $title;
+	public function __construct(
+		private string $file,
+		public ?string $title = null,
+	) {
 	}
 
 
@@ -54,7 +54,7 @@ class Test
 
 
 	/**
-	 * @return string[]|string[][]
+	 * @return list<string|array{string, string}>
 	 */
 	public function getArguments(): array
 	{
@@ -70,9 +70,10 @@ class Test
 	}
 
 
+	/** @return self::Failed|self::Passed|self::Skipped */
 	public function getResult(): int
 	{
-		return $this->result;
+		return $this->result ?: throw new \LogicException('Result is not set yet.');
 	}
 
 
@@ -92,7 +93,7 @@ class Test
 
 
 	/**
-	 * Full output (stdout + stderr)
+	 * Returns combined stdout and stderr output.
 	 */
 	public function getOutput(): string
 	{
@@ -100,10 +101,20 @@ class Test
 	}
 
 
-	/**
-	 * @return static
-	 */
-	public function withArguments(array $args): self
+	public function withTitle(string $title): self
+	{
+		if ($this->hasResult()) {
+			throw new \LogicException('Cannot change title to test which already has a result.');
+		}
+
+		$me = clone $this;
+		$me->title = $title;
+		return $me;
+	}
+
+
+	/** @param array<int|string|array<int|string>>  $args */
+	public function withArguments(array $args): static
 	{
 		if ($this->hasResult()) {
 			throw new \LogicException('Cannot change arguments of test which already has a result.');
@@ -122,10 +133,8 @@ class Test
 	}
 
 
-	/**
-	 * @return static
-	 */
-	public function withResult(int $result, ?string $message, ?float $duration = null): self
+	/** @param self::Failed|self::Passed|self::Skipped  $result */
+	public function withResult(int $result, ?string $message, ?float $duration = null): static
 	{
 		if ($this->hasResult()) {
 			throw new \LogicException("Result of test is already set to $this->result with message '$this->message'.");

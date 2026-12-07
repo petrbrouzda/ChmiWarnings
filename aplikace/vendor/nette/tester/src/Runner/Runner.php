@@ -1,48 +1,59 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Tester.
  * Copyright (c) 2009 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Tester\Runner;
 
-use Tester\Environment;
+use Tester\{Environment, Helpers};
 
 
 /**
- * Test runner.
+ * Discovers tests, schedules parallel jobs, and aggregates results.
  */
 class Runner
 {
-	/** @var string[]  paths to test files/directories */
+	/** @var list<string>  paths to test files/directories */
 	public array $paths = [];
 
-	/** @var string[] */
+	/** @var list<string> */
 	public array $ignoreDirs = ['vendor'];
 	public int $threadCount = 1;
+
+	/** time limit for a single test in seconds, overridable by @timeout annotation; null = no limit */
+	public ?float $timeout = null;
 	public TestHandler $testHandler;
 
-	/** @var OutputHandler[] */
+	/** @var list<OutputHandler> */
 	public array $outputHandlers = [];
 	public bool $stopOnFail = false;
-	private PhpInterpreter $interpreter;
+
+	/** @var array<string, string>  environment variables for test processes */
 	private array $envVars = [];
 
 	/** @var Job[] */
 	private array $jobs;
+
+	/** @var \WeakMap<Job, \Closure(Job): void>  jobs finished by a callback instead of test assessment */
+	private \WeakMap $jobCallbacks;
 	private bool $interrupted = false;
 	private ?string $tempDir = null;
 	private bool $result;
+
+	/** @var array<string, int>  test signature => result (Test::Prepared|Passed|Failed|Skipped) */
 	private array $lastResults = [];
+	private int $jobCount = 0;
+	private int $finishedCount = 0;
+	private int $testCount = 0;
 
 
-	public function __construct(PhpInterpreter $interpreter)
-	{
-		$this->interpreter = $interpreter;
+	public function __construct(
+		private PhpInterpreter $interpreter,
+	) {
 		$this->testHandler = new TestHandler($this);
+		$this->jobCallbacks = new \WeakMap;
 	}
 
 
@@ -52,6 +63,7 @@ class Runner
 	}
 
 
+	/** @return array<string, string> */
 	public function getEnvironmentVariables(): array
 	{
 		return $this->envVars;
@@ -83,49 +95,77 @@ class Runner
 			$handler->begin();
 		}
 
-		$this->jobs = $running = [];
-		foreach ($this->paths as $path) {
-			$this->findTests($path);
-		}
-
-		if ($this->tempDir) {
-			usort(
-				$this->jobs,
-				fn(Job $a, Job $b): int => $this->getLastResult($a->getTest()) - $this->getLastResult($b->getTest())
-			);
-		}
-
-		$threads = range(1, $this->threadCount);
-
-		$async = $this->threadCount > 1 && count($this->jobs) > 1;
-
+		$running = [];
 		try {
-			while (($this->jobs || $running) && !$this->interrupted) {
-				while ($threads && $this->jobs) {
+			$this->jobs = [];
+			$this->finishedCount = $this->jobCount = $this->testCount = 0;
+			foreach ($this->paths as $path) {
+				$this->findTests($path);
+			}
+
+			if ($this->tempDir) {
+				usort(
+					$this->jobs,
+					fn(Job $a, Job $b): int => $this->getLastResult($a->getTest()) - $this->getLastResult($b->getTest()),
+				);
+			}
+
+			$threads = range(1, $this->threadCount);
+			$async = $this->threadCount > 1;
+
+			// once interrupted, no new job is started, but the running ones are finished and assessed
+			while (($this->jobs && !$this->interrupted) || $running) {
+				while ($threads && $this->jobs && !$this->interrupted) {
 					$running[] = $job = array_shift($this->jobs);
 					$job->setEnvironmentVariable(Environment::VariableThread, (string) array_shift($threads));
+					foreach ($this->outputHandlers as $handler) {
+						if (method_exists($handler, 'jobStarted')) {
+							$handler->jobStarted($job);
+						}
+					}
 					$job->run(async: $async);
 				}
 
 				if ($async) {
-					usleep(Job::RunSleep); // stream_select() doesn't work with proc_open()
+					foreach ($this->outputHandlers as $handler) {
+						if (method_exists($handler, 'tick')) {
+							$handler->tick($running);
+						}
+					}
+
+					Job::waitForActivity($running);
 				}
 
 				foreach ($running as $key => $job) {
-					if ($this->interrupted) {
-						break 2;
-					}
-
 					if (!$job->isRunning()) {
 						$threads[] = $job->getEnvironmentVariable(Environment::VariableThread);
-						$this->testHandler->assess($job);
+						$this->finishedCount++;
 						unset($running[$key]);
+						if (isset($this->jobCallbacks[$job])) {
+							($this->jobCallbacks[$job])($job);
+							unset($this->jobCallbacks[$job]);
+						} else {
+							$this->testHandler->assess($job);
+						}
 					}
 				}
 			}
 		} finally {
+			foreach ($running as $job) {
+				$job->terminate();
+			}
+
+			$error = null;
 			foreach ($this->outputHandlers as $handler) {
-				$handler->end();
+				try {
+					$handler->end();
+				} catch (\Throwable $e) {
+					$error ??= $e;
+				}
+			}
+
+			if ($error) {
+				throw $error;
 			}
 		}
 
@@ -154,7 +194,7 @@ class Runner
 		} else {
 			foreach (glob(str_replace('[', '[[]', $path)) ?: [] as $file) {
 				if (is_file($file)) {
-					$this->testHandler->initiate(realpath($file));
+					$this->testHandler->initiate(realpath($file) ?: $file);
 				}
 			}
 		}
@@ -162,16 +202,23 @@ class Runner
 
 
 	/**
-	 * Appends new job to queue.
+	 * Appends new job to queue. When $onFinished is given, the job is not assessed as a test;
+	 * the callback receives the finished Job instead (used e.g. for TestCase methods discovery).
+	 * @param  ?\Closure(Job): void  $onFinished
 	 */
-	public function addJob(Job $job): void
+	public function addJob(Job $job, ?\Closure $onFinished = null): void
 	{
 		$this->jobs[] = $job;
+		$this->jobCount++;
+		if ($onFinished) {
+			$this->jobCallbacks[$job] = $onFinished;
+		}
 	}
 
 
 	public function prepareTest(Test $test): void
 	{
+		$this->testCount++;
 		foreach ($this->outputHandlers as $handler) {
 			$handler->prepare($test);
 		}
@@ -179,7 +226,7 @@ class Runner
 
 
 	/**
-	 * Writes to output handlers.
+	 * Notifies all output handlers that a test has finished, updates the result cache, and stops on failure if configured.
 	 */
 	public function finishTest(Test $test): void
 	{
@@ -208,6 +255,27 @@ class Runner
 	}
 
 
+	public function getJobCount(): int
+	{
+		return $this->jobCount;
+	}
+
+
+	public function getFinishedCount(): int
+	{
+		return $this->finishedCount;
+	}
+
+
+	/**
+	 * Returns the number of discovered tests, including those skipped during initiation.
+	 */
+	public function getTestCount(): int
+	{
+		return $this->testCount;
+	}
+
+
 	private function getLastResult(Test $test): int
 	{
 		$signature = $test->getSignature();
@@ -217,7 +285,7 @@ class Runner
 
 		$file = $this->getLastResultFilename($test);
 		if (is_file($file)) {
-			return $this->lastResults[$signature] = (int) file_get_contents($file);
+			return $this->lastResults[$signature] = (int) Helpers::readFile($file);
 		}
 
 		return $this->lastResults[$signature] = Test::Prepared;

@@ -1,37 +1,35 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
 
-declare(strict_types=1);
-
 namespace Nette\DI\Extensions;
 
 use Nette;
-use Nette\DI\Container;
-use Nette\DI\DynamicParameter;
-use Nette\DI\Helpers;
-use Nette\PhpGenerator\Method;
+use Nette\DI\{DynamicParameter, Helpers};
 
 
 /**
- * Parameters.
+ * Processes container parameters and injects them into the generated container.
  */
 final class ParametersExtension extends Nette\DI\CompilerExtension
 {
 	/** @var string[] */
 	public array $dynamicParams = [];
 
-	/** @var string[][] */
+	/** @var list<array{DynamicParameter, string, list<int|string>}> */
 	public array $dynamicValidators = [];
-	private array $compilerConfig;
+
+	/** @var array<string, mixed> */
+	protected $config = [];
 
 
-	public function __construct(array &$compilerConfig)
-	{
-		$this->compilerConfig = &$compilerConfig;
+	public function __construct(
+		/** @var array<string, array<mixed[]>> */
+		private array &$compilerConfig,
+	) {
 	}
 
 
@@ -40,7 +38,7 @@ final class ParametersExtension extends Nette\DI\CompilerExtension
 		$builder = $this->getContainerBuilder();
 		$params = $this->config;
 		foreach ($this->dynamicParams as $key) {
-			$params[$key] = new DynamicParameter('$this->getParameter(' . var_export($key, true) . ')');
+			$params[$key] = new DynamicParameter('$this->getParameter(' . var_export($key, return: true) . ')');
 		}
 
 		$builder->parameters = Helpers::expand($params, $params, recursive: true);
@@ -63,9 +61,9 @@ final class ParametersExtension extends Nette\DI\CompilerExtension
 			});
 		}
 
-		$method = Method::from([Container::class, 'getStaticParameters'])
+		$manipulator = new Nette\PhpGenerator\ClassManipulator($class);
+		$manipulator->inheritMethod('getStaticParameters')
 			->addBody('return ?;', [array_diff_key($builder->parameters, $dynamicParams)]);
-		$class->addMember($method);
 
 		if (!$dynamicParams) {
 			return;
@@ -73,7 +71,7 @@ final class ParametersExtension extends Nette\DI\CompilerExtension
 
 		$resolver = new Nette\DI\Resolver($builder);
 		$generator = new Nette\DI\PhpGenerator($builder);
-		$method = $class->inheritMethod('getDynamicParameter');
+		$method = $manipulator->inheritMethod('getDynamicParameter');
 		$method->addBody('return match($key) {');
 		foreach ($dynamicParams as $key => $foo) {
 			$value = Helpers::expand($this->config[$key] ?? null, $builder->parameters);
@@ -86,8 +84,8 @@ final class ParametersExtension extends Nette\DI\CompilerExtension
 		}
 		$method->addBody("\tdefault => parent::getDynamicParameter(\$key),\n};");
 
-		if ($preload = array_keys($dynamicParams, true, true)) {
-			$method = $class->inheritMethod('getParameters');
+		if ($preload = array_keys($dynamicParams, filter_value: true, strict: true)) {
+			$method = $manipulator->inheritMethod('getParameters');
 			$method->addBody('array_map($this->getParameter(...), ?);', [$preload]);
 			$method->addBody('return parent::getParameters();');
 		}

@@ -1,11 +1,9 @@
-<?php
+<?php declare(strict_types=1);
 
 /**
  * This file is part of the Nette Framework (https://nette.org)
  * Copyright (c) 2004 David Grudl (https://davidgrudl.com)
  */
-
-declare(strict_types=1);
 
 namespace Nette\PhpGenerator;
 
@@ -13,7 +11,7 @@ use Nette;
 
 
 /**
- * Trait description.
+ * Definition of a trait with properties, methods, constants and traits.
  */
 final class TraitType extends ClassLike
 {
@@ -22,7 +20,11 @@ final class TraitType extends ClassLike
 	use Traits\PropertiesAware;
 	use Traits\TraitsAware;
 
-	public function addMember(Method|Property|Constant|TraitUse $member): static
+	/**
+	 * Adds a member to the trait.
+	 * @throws Nette\InvalidStateException if the member already exists and $overwrite is false
+	 */
+	public function addMember(Method|Property|Constant|TraitUse $member, bool $overwrite = false): static
 	{
 		$name = $member->getName();
 		[$type, $n] = match (true) {
@@ -31,7 +33,7 @@ final class TraitType extends ClassLike
 			$member instanceof Property => ['properties', $name],
 			$member instanceof TraitUse => ['traits', $name],
 		};
-		if (isset($this->$type[$n])) {
+		if (!$overwrite && isset($this->$type[$n])) {
 			throw new Nette\InvalidStateException("Cannot add member '$name', because it already exists.");
 		}
 		$this->$type[$n] = $member;
@@ -39,12 +41,12 @@ final class TraitType extends ClassLike
 	}
 
 
-	public function __clone()
+	public function __clone(): void
 	{
-		$clone = fn($item) => clone $item;
-		$this->consts = array_map($clone, $this->consts);
-		$this->methods = array_map($clone, $this->methods);
-		$this->properties = array_map($clone, $this->properties);
-		$this->traits = array_map($clone, $this->traits);
+		parent::__clone();
+		$this->consts = array_map(fn(Constant $c) => clone $c, $this->consts);
+		$this->methods = array_map(fn(Method $m) => clone $m, $this->methods);
+		$this->properties = array_map(fn(Property $p) => clone $p, $this->properties);
+		$this->traits = array_map(fn(TraitUse $t) => clone $t, $this->traits);
 	}
 }
