@@ -11,16 +11,13 @@
 		}
 	],
 	"require": {
-		"php": "8.4 - 8.6",
-		"ext-json": "*",
-		"ext-mbstring": "*"
+		"php": "8.0 - 8.6",
+		"ext-json": "*"
 	},
 	"require-dev": {
 		"nette/tester": "^2.4",
 		"tracy/tracy": "^2.7",
-		"phpstan/phpstan": "^2.3@stable",
-		"phpstan/extension-installer": "^1.4@stable",
-		"nette/phpstan-rules": "^1.0"
+		"phpstan/phpstan-nette": "^2.0@stable"
 	},
 	"autoload": {
 		"classmap": ["src/"],
@@ -32,17 +29,11 @@
 	"bin": ["bin/neon-lint"],
 	"scripts": {
 		"phpstan": "phpstan analyse",
-		"tester": "tester tests -s",
-		"spec": "php tests/fetch-spec.php"
+		"tester": "tester tests -s"
 	},
 	"extra": {
 		"branch-alias": {
-			"dev-master": "4.0-dev"
-		}
-	},
-	"config": {
-		"allow-plugins": {
-			"phpstan/extension-installer": true
+			"dev-master": "3.4-dev"
 		}
 	}
 }

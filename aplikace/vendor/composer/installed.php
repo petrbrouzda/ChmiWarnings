@@ -83,9 +83,9 @@
             'dev_requirement' => false,
         ),
         'nette/neon' => array(
-            'pretty_version' => 'v4.0.1',
-            'version' => '4.0.1.0',
-            'reference' => '8fd6289466739c13f4b196936fa185bd933e1ddb',
+            'pretty_version' => 'v3.4.10',
+            'version' => '3.4.10.0',
+            'reference' => 'af5d261a7664b3d6377c8528206cd5a7fe21b982',
             'type' => 'library',
             'install_path' => __DIR__ . '/../nette/neon',
             'aliases' => array(),
